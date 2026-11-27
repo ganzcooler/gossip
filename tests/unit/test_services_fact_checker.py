@@ -2,7 +2,13 @@
 
 import pytest
 
-from app.core.post_models import FactCheckResult, SourceExcerpt, SummaryDraft
+from app.core.post_models import (
+    FactCheckResult,
+    SourceExcerpt,
+    SummaryBrief,
+    SummaryDraft,
+    TopicBrief,
+)
 from app.services.fact_checker import (
     FactCheckError,
     FactCheckFailedError,
@@ -26,6 +32,22 @@ EXCERPTS = [
     )
 ]
 
+BRIEFS = [
+    SummaryBrief(
+        point="Der Haushalt wurde einstimmig beschlossen.",
+        relevance="Die Mittel sind für alle Ortsteile wichtig.",
+        source_anchors=["Der Rat beschließt den Haushalt einstimmig."],
+    )
+]
+
+TOPIC_BRIEF = TopicBrief(
+    slug="haushalt",
+    title="Haushalt beschlossen",
+    focus="Die wichtigsten Posten im Gemeindehaushalt",
+    relevance="Die Entscheidung betrifft alle Ortsteile.",
+    source_anchors=["Der Rat beschließt den Haushalt einstimmig."],
+)
+
 
 def _draft(body: str = "x" * 120) -> SummaryDraft:
     return SummaryDraft(
@@ -48,6 +70,8 @@ def _draft(body: str = "x" * 120) -> SummaryDraft:
 async def _gate(draft, fake, **overrides):
     arguments = {
         "draft_schema": SummaryDraft,
+        "briefs": BRIEFS,
+        "protocol_text": PROTOCOL_TEXT,
         "fact_check_role": "summary_fact_check",
         "repair_role": "summary_repair",
     }
@@ -72,7 +96,8 @@ async def test_empty_issue_list_passes_without_a_repair_call():
     assert call.schema is FactCheckResult
     assert draft.cover_title in call.prompt
     assert EXCERPTS[0].excerpt in call.prompt
-    assert PROTOCOL_TEXT not in call.prompt
+    assert BRIEFS[0].point in call.prompt
+    assert PROTOCOL_TEXT in call.prompt
 
 
 async def test_issues_trigger_one_repair_and_a_second_check():
@@ -102,8 +127,27 @@ async def test_issues_trigger_one_repair_and_a_second_check():
     assert fake.calls[1].schema is SummaryDraft
     assert issues[0] in fake.calls[1].prompt
     assert EXCERPTS[0].excerpt in fake.calls[1].prompt
-    assert PROTOCOL_TEXT not in fake.calls[1].prompt
+    assert BRIEFS[0].point in fake.calls[1].prompt
+    assert PROTOCOL_TEXT in fake.calls[1].prompt
     assert repaired.cover_title in fake.calls[2].prompt
+    assert BRIEFS[0].point in fake.calls[2].prompt
+    assert PROTOCOL_TEXT in fake.calls[2].prompt
+
+
+async def test_topic_brief_and_full_protocol_reach_the_check():
+    draft = _draft()
+    fake = FakeLLMClient(
+        json_responses={"summary_fact_check": [FactCheckResult(issues=[])]}
+    )
+
+    outcome = await _gate(draft, fake, briefs=[TOPIC_BRIEF])
+
+    assert outcome.repaired is False
+    call = fake.calls[0]
+    assert TOPIC_BRIEF.slug in call.prompt
+    assert TOPIC_BRIEF.focus in call.prompt
+    assert TOPIC_BRIEF.relevance in call.prompt
+    assert PROTOCOL_TEXT in call.prompt
 
 
 async def test_remaining_issues_after_repair_are_a_hard_failure():
