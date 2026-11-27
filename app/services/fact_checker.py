@@ -2,9 +2,9 @@
 
 Summary and topic content paths call the same functions with distinct role
 names. The gate is deliberately not advisory: remaining issues after repair
-raise :class:`FactCheckFailedError`. The fact-check call sees only the draft
-and excerpts; the repair call sees only the draft, the issues, and the
-excerpts. No protocol text or conversation history is passed.
+raise :class:`FactCheckFailedError`. The check and repair calls receive the
+draft, the relevant briefs, the Quellenanker excerpts and the full protocol
+text so the model can verify statements beyond the retrieved excerpts.
 """
 
 from __future__ import annotations
@@ -15,7 +15,12 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
-from app.core.post_models import FactCheckResult, SourceExcerpt
+from app.core.post_models import (
+    FactCheckResult,
+    SourceExcerpt,
+    SummaryBrief,
+    TopicBrief,
+)
 from app.core.post_prompts import build_fact_check_prompt, build_repair_prompt
 from app.services.llm_client import (
     LLMAuthenticationError,
@@ -83,9 +88,16 @@ async def _check(
     excerpts: Sequence[SourceExcerpt],
     llm: LLMClient,
     *,
+    briefs: Sequence[SummaryBrief | TopicBrief],
+    protocol_text: str,
     role: str,
 ) -> FactCheckResult:
-    prompt = build_fact_check_prompt(draft=draft, excerpts=excerpts)
+    prompt = build_fact_check_prompt(
+        draft=draft,
+        briefs=briefs,
+        excerpts=excerpts,
+        protocol_text=protocol_text,
+    )
     response = await _generate(
         llm,
         role=role,
@@ -103,10 +115,18 @@ async def _repair(
     excerpts: Sequence[SourceExcerpt],
     llm: LLMClient,
     *,
+    briefs: Sequence[SummaryBrief | TopicBrief],
+    protocol_text: str,
     role: str,
     draft_schema: type[BaseModel],
 ) -> BaseModel:
-    prompt = build_repair_prompt(draft=draft, issues=issues, excerpts=excerpts)
+    prompt = build_repair_prompt(
+        draft=draft,
+        issues=issues,
+        briefs=briefs,
+        excerpts=excerpts,
+        protocol_text=protocol_text,
+    )
     return await _generate(
         llm,
         role=role,
@@ -122,6 +142,8 @@ async def enforce_fact_check(
     llm: LLMClient,
     *,
     draft_schema: type[BaseModel],
+    briefs: Sequence[SummaryBrief | TopicBrief],
+    protocol_text: str,
     fact_check_role: str = DEFAULT_FACT_CHECK_ROLE,
     repair_role: str = DEFAULT_REPAIR_ROLE,
 ) -> FactCheckOutcome:
@@ -131,7 +153,14 @@ async def enforce_fact_check(
     means a call could not complete. ``FactCheckFailedError`` means the draft
     still has issues after repair; the issues are attached to the error.
     """
-    result = await _check(draft, excerpts, llm, role=fact_check_role)
+    result = await _check(
+        draft,
+        excerpts,
+        llm,
+        briefs=briefs,
+        protocol_text=protocol_text,
+        role=fact_check_role,
+    )
     if result.passed:
         return FactCheckOutcome(draft=draft)
 
@@ -140,11 +169,18 @@ async def enforce_fact_check(
         result.issues,
         excerpts,
         llm,
+        briefs=briefs,
+        protocol_text=protocol_text,
         role=repair_role,
         draft_schema=draft_schema,
     )
     second = await _check(
-        repaired_draft, excerpts, llm, role=fact_check_role
+        repaired_draft,
+        excerpts,
+        llm,
+        briefs=briefs,
+        protocol_text=protocol_text,
+        role=fact_check_role,
     )
     if not second.passed:
         raise FactCheckFailedError(

@@ -1032,6 +1032,8 @@ class PostPipeline:
                     excerpts,
                     self.llm_client,
                     draft_schema=type(draft),
+                    briefs=briefs,
+                    protocol_text=protocol.pdf_text,
                     fact_check_role="summary_fact_check",
                     repair_role="summary_repair",
                 )
@@ -1438,6 +1440,8 @@ class PostPipeline:
                     excerpts,
                     self.llm_client,
                     draft_schema=type(draft),
+                    briefs=[brief],
+                    protocol_text=protocol.pdf_text,
                     fact_check_role="topic_fact_check",
                     repair_role="topic_repair",
                 )

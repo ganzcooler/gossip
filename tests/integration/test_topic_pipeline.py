@@ -335,8 +335,11 @@ async def test_summary_failure_does_not_block_topic_content(
     assert plan.topic_briefs[1].focus in writer_calls[1].prompt
     assert plan.topic_briefs[0].focus not in writer_calls[1].prompt
     assert PROTOCOL_TEXT not in writer_calls[1].prompt
-    for call in fake.calls_for("topic_fact_check"):
-        assert PROTOCOL_TEXT not in call.prompt
+    topic_fact_check_calls = fake.calls_for("topic_fact_check")
+    assert len(topic_fact_check_calls) == 2
+    for brief, call in zip(plan.topic_briefs, topic_fact_check_calls):
+        assert brief.focus in call.prompt
+        assert PROTOCOL_TEXT in call.prompt
     for call in fake.calls_for("caption_writer"):
         assert PROTOCOL_TEXT not in call.prompt
 
@@ -427,7 +430,8 @@ async def test_one_topic_fact_check_failure_leaves_other_topics_draft(
     repair_calls = fake.calls_for("topic_repair")
     assert len(repair_calls) == 1
     assert issues[0] in repair_calls[0].prompt
-    assert PROTOCOL_TEXT not in repair_calls[0].prompt
+    assert PROTOCOL_TEXT in repair_calls[0].prompt
+    assert plan.topic_briefs[0].focus in repair_calls[0].prompt
     assert plan.topic_briefs[1].focus not in repair_calls[0].prompt
 
 

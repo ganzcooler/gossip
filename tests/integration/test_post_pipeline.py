@@ -490,7 +490,22 @@ async def test_pipeline_persists_summary_content_slides_caption_and_alt_texts(
         "topic_pair_art_artifact_check",
     ]
     assert PROTOCOL_TEXT in fake.calls[0].prompt
-    for call in fake.calls[1:]:
+    summary_fact_check_calls = fake.calls_for("summary_fact_check")
+    topic_fact_check_calls = fake.calls_for("topic_fact_check")
+    assert len(summary_fact_check_calls) == 1
+    assert len(topic_fact_check_calls) == 2
+    assert PROTOCOL_TEXT in summary_fact_check_calls[0].prompt
+    for brief in plan.summary_briefs:
+        assert brief.point in summary_fact_check_calls[0].prompt
+    for brief, call in zip(plan.topic_briefs, topic_fact_check_calls):
+        assert PROTOCOL_TEXT in call.prompt
+        assert brief.focus in call.prompt
+    other_calls = [
+        call
+        for call in fake.calls[1:]
+        if call.role not in {"summary_fact_check", "topic_fact_check"}
+    ]
+    for call in other_calls:
         assert PROTOCOL_TEXT not in call.prompt
     assert "Die wichtigsten Posten" not in fake.calls[1].prompt
     visual_prompt_calls = fake.calls_for("summary_visual_prompts")
