@@ -287,6 +287,18 @@ def fact_check_json(
     }
 
 
+def fact_check_passed(report: object) -> bool:
+    """True only when the persisted report recorded a passing check."""
+    return isinstance(report, dict) and report.get("passed") is True
+
+
+def review_required(report: object) -> bool:
+    """True only for an explicit red or unavailable persisted check."""
+    if not isinstance(report, dict):
+        return False
+    return report.get("passed") is False or report.get("checked") is False
+
+
 __all__ = [
     "DEFAULT_FACT_CHECK_ROLE",
     "DEFAULT_REPAIR_ROLE",
@@ -294,4 +306,6 @@ __all__ = [
     "FactCheckOutcome",
     "enforce_fact_check",
     "fact_check_json",
+    "fact_check_passed",
+    "review_required",
 ]

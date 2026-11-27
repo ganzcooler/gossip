@@ -69,7 +69,7 @@ A short exact quote or precise section label from the Protokoll used to retrieve
 _Avoid_: Anker, Zitat, Referenz
 
 **Faktenprüfung**:
-The corrective check that compares a draft against the full Protokoll, reports Prüfbefunde with an exact quote, finding and correction, and drives up to two Korrektur rounds. Unresolved or unavailable checks are recorded in `fact_check_json` and surfaced as `review_required` without blocking the Beitrag.
+The corrective check that compares a draft against the full Protokoll, reports Prüfbefund entries with an exact quote, finding and correction, and drives up to two Korrektur rounds. Unresolved or unavailable checks are recorded in `fact_check_json` and surfaced as `review_required` without blocking the Beitrag.
 _Avoid_: Fact Check, QA
 
 **Artefaktprüfung**:
@@ -77,7 +77,7 @@ The decision-model gate that inspects each final generated image for unintended 
 _Avoid_: Bildprüfung, Vision-Check
 
 **Prüfbefund**:
-The list of objections a check returns for one artifact; an empty Prüfbefund means the artifact passed.
+The list of objections a check returns for one artifact; a single entry is a Prüfbefund string in the `Zitat: ... | Befund: ... | Korrektur: ...` form, and an empty list means the artifact passed.
 _Avoid_: Fehlerliste, Issue-Liste
 
 **Freigabe**:

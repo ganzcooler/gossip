@@ -44,8 +44,10 @@ from app.services.caption_writer import (
 )
 from app.services.editorial_planner import plan_protocol
 from app.services.fact_checker import (
-    fact_check_json,
+    FactCheckOutcome,
     enforce_fact_check,
+    fact_check_json,
+    fact_check_passed,
 )
 from app.services.output_cleanup import (
     cleanup_protocol_output,
@@ -94,6 +96,23 @@ from app.services.visual_prompts import (
 logger = logging.getLogger(__name__)
 
 GENERATOR_VERSION = "post-pipeline-v1"
+
+
+def _log_fact_check_outcome(post: Post, outcome: FactCheckOutcome) -> None:
+    """Log every unresolved or unavailable check with the post context."""
+    if outcome.passed and outcome.checked:
+        return
+    logger.warning(
+        "Faktenprüfung left post %s (%s/%s) as a warning: "
+        "passed=%s checked=%s repair_attempts=%s issues=%s",
+        post.id,
+        post.post_type,
+        post.slug,
+        outcome.passed,
+        outcome.checked,
+        outcome.repair_attempts,
+        list(outcome.issues),
+    )
 
 
 @dataclass(frozen=True)
@@ -201,6 +220,11 @@ class PostPipeline:
             stage = "writer"
         else:
             stage = self._stage_from_failed_step(post)
+            if (
+                not fact_check_passed(post.fact_check_json)
+                and stage in {"visual_prompts", "image_generation", "render"}
+            ):
+                stage = "fact_check"
 
         post.status = "draft"
         post.failed_step = None
@@ -371,7 +395,7 @@ class PostPipeline:
         slides = await self._load_slides(db, post.id)
         if not slides or not post.slide_plan_json:
             return "slide_composer"
-        if not self._fact_check_passed(post):
+        if not fact_check_passed(post.fact_check_json):
             return "fact_check"
         if not post.caption:
             return "caption"
@@ -829,11 +853,6 @@ class PostPipeline:
         )
 
     @staticmethod
-    def _fact_check_passed(post: Post) -> bool:
-        data = post.fact_check_json or {}
-        return isinstance(data, dict) and bool(data.get("passed"))
-
-    @staticmethod
     def _sync_post_title(post: Post, draft: SummaryDraft | TopicDraft) -> None:
         if post.post_type == "summary":
             post.title = draft.cover_title
@@ -1022,7 +1041,9 @@ class PostPipeline:
                 markdown=render_summary_markdown(draft),
             )
 
-        skip_gate = start == "caption" and self._fact_check_passed(post)
+        skip_gate = start == "caption" and fact_check_passed(
+            post.fact_check_json
+        )
         if not skip_gate:
             try:
                 outcome = await enforce_fact_check(
@@ -1038,9 +1059,18 @@ class PostPipeline:
             except LLMAuthenticationError:
                 raise
             except Exception as exc:
+                logger.error(
+                    "Faktenprüfung raised an unexpected error for post %s "
+                    "(%s/%s): %s",
+                    post.id,
+                    post.post_type,
+                    post.slug,
+                    exc,
+                )
                 await self._fail_post(db, post, "fact_check", exc)
                 return None
 
+            _log_fact_check_outcome(post, outcome)
             draft = outcome.draft
             self._sync_post_title(post, draft)
             if outcome.repaired:
@@ -1423,7 +1453,9 @@ class PostPipeline:
                 markdown=composition.markdown,
             )
 
-        skip_gate = start == "caption" and self._fact_check_passed(post)
+        skip_gate = start == "caption" and fact_check_passed(
+            post.fact_check_json
+        )
         if not skip_gate:
             try:
                 outcome = await enforce_fact_check(
@@ -1439,9 +1471,18 @@ class PostPipeline:
             except LLMAuthenticationError:
                 raise
             except Exception as exc:
+                logger.error(
+                    "Faktenprüfung raised an unexpected error for post %s "
+                    "(%s/%s): %s",
+                    post.id,
+                    post.post_type,
+                    post.slug,
+                    exc,
+                )
                 await self._fail_post(db, post, "fact_check", exc)
                 return None
 
+            _log_fact_check_outcome(post, outcome)
             draft = outcome.draft
             self._sync_post_title(post, draft)
             if outcome.repaired:

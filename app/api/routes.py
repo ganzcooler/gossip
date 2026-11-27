@@ -7,6 +7,7 @@ from app.core.config import ARTICLES_DIR
 from app.database import get_db
 from app.models import Protocol, Article, Post
 from app.services.llm_client import OpenRouterLLMClient
+from app.services.fact_checker import review_required
 from app.services.post_pipeline import PostPipeline
 from app.services.protocol_fetcher import fetch_protocols_job
 
@@ -22,16 +23,6 @@ def _isoformat(value):
     return value.isoformat() if value is not None else None
 
 
-def _review_required(fact_check_json) -> bool:
-    """A warning only exists for an explicit red or unavailable check."""
-    if not isinstance(fact_check_json, dict):
-        return False
-    return (
-        fact_check_json.get("passed") is False
-        or fact_check_json.get("checked") is False
-    )
-
-
 def _serialize_post_summary(post):
     """Compact post representation for protocol post listings."""
     return {
@@ -45,7 +36,7 @@ def _serialize_post_summary(post):
         "failed_step": post.failed_step,
         "caption": post.caption,
         "slide_count": len(post.slides),
-        "review_required": _review_required(post.fact_check_json),
+        "review_required": review_required(post.fact_check_json),
         "created_at": _isoformat(post.created_at),
         "updated_at": _isoformat(post.updated_at),
     }
@@ -77,8 +68,13 @@ def _serialize_asset(asset):
 
 
 def _serialize_post_detail(post):
-    """Full post representation including ordered Folien and assets."""
+    """Full post representation including ordered Folien and assets.
+
+    ``review_required`` stays a list-level warning flag; the detail exposes the
+    underlying ``fact_check_json`` instead.
+    """
     data = _serialize_post_summary(post)
+    data.pop("review_required")
     data.update(
         {
             "content_json": post.content_json,

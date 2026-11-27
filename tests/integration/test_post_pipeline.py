@@ -1,6 +1,7 @@
 """End-to-end ticket-03/04/05 behaviour against a real PostgreSQL schema."""
 
 import io
+import logging
 from datetime import date
 
 import httpx
@@ -878,6 +879,245 @@ async def test_red_summary_after_two_repairs_stays_ready_with_warning(
     assert latest_repair.points[0].body in fake.calls[6].prompt
 
 
+async def test_red_final_check_logs_a_contextual_warning(
+    postgres_session, tmp_path, caplog
+):
+    plan = _plan()
+    original = _summary_draft(plan)
+    first_repair = _summary_draft(plan)
+    first_repair.points[0].body = (
+        "Der erste korrigierte Beschluss ist belegt. " * 4
+    )[:120].ljust(120, "x")
+    latest_repair = _summary_draft(plan)
+    latest_repair.points[0].body = (
+        "Der zweite korrigierte Beschluss ist belegt. " * 4
+    )[:120].ljust(120, "x")
+    first_issue = "Zitat: Erster Entwurf | Befund: nicht belegt | Korrektur: streichen"
+    second_issue = "Zitat: Erste Korrektur | Befund: nicht belegt | Korrektur: streichen"
+    final_issue = "Zitat: Zweite Korrektur | Befund: weiterhin nicht belegt | Korrektur: streichen"
+    fake = FakeLLMClient(
+        json_responses={
+            "planner": [plan],
+            "summary_writer": [original],
+            "summary_fact_check": [
+                FactCheckResult(issues=[first_issue]),
+                FactCheckResult(issues=[second_issue]),
+                FactCheckResult(issues=[final_issue]),
+            ],
+            "summary_repair": [first_repair, latest_repair],
+            "caption_writer": [CaptionDraft(body="Der Rat hat entschieden.")],
+            "summary_visual_prompts": [
+                VisualPrompts(cover_prompt="Weite, ruhige Szene am Ortsrand.")
+            ],
+        },
+        image_responses={"summary_cover": [_cover_png_bytes()]},
+    )
+    _script_topics_success(fake, plan=plan)
+    protocol = await _add_protocol(postgres_session)
+    caplog.set_level(logging.WARNING, logger="app.services.post_pipeline")
+
+    await PostPipeline(fake, output_dir=tmp_path).run(
+        protocol, postgres_session
+    )
+
+    summary = (await _posts(postgres_session, protocol))[0]
+    assert summary.status == "ready", (summary.failed_step, summary.error)
+    assert summary.fact_check_json["passed"] is False
+    assert summary.fact_check_json["checked"] is True
+    assert summary.fact_check_json["repair_attempts"] == 2
+    assert summary.content_json["draft"]["points"][0]["body"] == (
+        latest_repair.points[0].body
+    )
+
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "app.services.post_pipeline"
+        and record.levelno == logging.WARNING
+    ]
+    assert any(
+        f"post {summary.id}" in message
+        and "summary" in message
+        and "passed=False" in message
+        and "checked=True" in message
+        and "repair_attempts=2" in message
+        and final_issue in message
+        for message in messages
+    )
+
+
+async def test_retry_of_warning_after_later_visual_failure_rechecks_first(
+    postgres_session, tmp_path
+):
+    plan = _plan()
+    draft = _summary_draft(plan)
+    fake = FakeLLMClient(
+        json_responses={
+            "planner": [plan],
+            "summary_writer": [draft],
+            "summary_fact_check": [
+                LLMSchemaError("first check returned bad JSON")
+            ],
+            "caption_writer": [CaptionDraft(body="Alte Caption")],
+            "summary_visual_prompts": [
+                VisualPrompts(cover_prompt="Alte ruhige Szene.")
+            ],
+        },
+        image_responses={"summary_cover": [_cover_png_bytes()]},
+    )
+    _script_topics_success(fake, plan=plan)
+    protocol = await _add_protocol(postgres_session)
+    pipeline = PostPipeline(fake, output_dir=tmp_path)
+    await pipeline.run(protocol, postgres_session)
+
+    summary = (await _posts(postgres_session, protocol))[0]
+    assert summary.status == "ready"
+    assert summary.fact_check_json["passed"] is False
+    assert summary.fact_check_json["checked"] is False
+    cached_draft = summary.content_json["draft"]
+
+    summary.status = "failed"
+    summary.failed_step = "render"
+    summary.error = "render broke after the warning"
+    for asset in await _assets(postgres_session, summary):
+        asset.status = "pending"
+        asset.path = None
+        asset.error = None
+    await postgres_session.commit()
+
+    fake.script_json("summary_fact_check", FactCheckResult(issues=[]))
+    fake.script_json("caption_writer", CaptionDraft(body="Neue Caption"))
+    fake.script_json(
+        "summary_visual_prompts",
+        VisualPrompts(cover_prompt="Neue ruhige Szene."),
+    )
+    fake.script_image("summary_cover", _cover_png_bytes())
+    start = len(fake.calls)
+
+    result = await pipeline.retry_post(summary, postgres_session)
+
+    retry_roles = [call.role for call in fake.calls[start:]]
+    assert retry_roles[0] == "summary_fact_check"
+    assert "summary_writer" not in retry_roles
+    assert retry_roles.index("summary_fact_check") < retry_roles.index(
+        "caption_writer"
+    )
+    assert retry_roles.index("summary_fact_check") < retry_roles.index(
+        "summary_visual_prompts"
+    )
+
+    refreshed = (await _posts(postgres_session, protocol))[0]
+    assert result.status == "ready"
+    assert refreshed.status == "ready"
+    assert refreshed.failed_step is None
+    assert refreshed.error is None
+    assert refreshed.content_json["draft"] == cached_draft
+    assert refreshed.fact_check_json == {
+        "passed": True,
+        "checked": True,
+        "issues": [],
+        "repaired": False,
+        "repair_attempts": 0,
+    }
+
+    async def override_get_db():
+        yield postgres_session
+
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as client:
+            list_response = await client.get(
+                f"/api/protocols/{protocol.id}/posts"
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert list_response.status_code == 200
+    listed = next(
+        post for post in list_response.json() if post["id"] == summary.id
+    )
+    assert listed["review_required"] is False
+
+
+async def test_second_repair_failure_keeps_the_first_repaired_draft(
+    postgres_session, tmp_path
+):
+    plan = _plan()
+    original = _summary_draft(plan)
+    first_repair = _summary_draft(plan)
+    first_repair.points[0].body = (
+        "Der erste korrigierte Beschluss ist belegt. " * 4
+    )[:120].ljust(120, "x")
+    first_issue = "Zitat: Erster Entwurf | Befund: nicht belegt | Korrektur: streichen"
+    second_issue = "Zitat: Erste Korrektur | Befund: nicht belegt | Korrektur: streichen"
+    fake = FakeLLMClient(
+        json_responses={
+            "planner": [plan],
+            "summary_writer": [original],
+            "summary_fact_check": [
+                FactCheckResult(issues=[first_issue]),
+                FactCheckResult(issues=[second_issue]),
+            ],
+            "summary_repair": [
+                first_repair,
+                LLMSchemaError("second repair failed"),
+            ],
+            "caption_writer": [CaptionDraft(body="Der Rat hat entschieden.")],
+            "summary_visual_prompts": [
+                VisualPrompts(cover_prompt="Weite, ruhige Szene am Ortsrand.")
+            ],
+        },
+        image_responses={"summary_cover": [_cover_png_bytes()]},
+    )
+    _script_topics_success(fake, plan=plan)
+    protocol = await _add_protocol(postgres_session)
+    await PostPipeline(fake, output_dir=tmp_path).run(
+        protocol, postgres_session
+    )
+
+    summary, haushalt, radweg = await _posts(postgres_session, protocol)
+
+    assert summary.status == "ready"
+    assert summary.failed_step is None
+    assert summary.error is None
+    assert summary.content_json["draft"]["points"][0]["body"] == (
+        first_repair.points[0].body
+    )
+    assert summary.fact_check_json == {
+        "passed": False,
+        "checked": True,
+        "issues": [
+            second_issue,
+            "Technischer Fehler bei der Korrektur: second repair failed",
+        ],
+        "repaired": True,
+        "repair_attempts": 2,
+    }
+    assert summary.caption.startswith(f"{CAPTION_FIRST_LINE}\n")
+    slides = await _slides(postgres_session, summary)
+    assert slides[1].body == first_repair.points[0].body.strip()
+    assets = await _assets(postgres_session, summary)
+    assert len(assets) == 1
+    assert assets[0].status == "ready"
+    assert assets[0].path is not None
+    assert haushalt.status == "ready"
+    assert radweg.status == "ready"
+    assert [call.role for call in fake.calls[:8]] == [
+        "planner",
+        "summary_writer",
+        "summary_fact_check",
+        "summary_repair",
+        "summary_fact_check",
+        "summary_repair",
+        "caption_writer",
+        "summary_visual_prompts",
+    ]
+    assert second_issue in fake.calls[5].prompt
+
+
 async def test_repair_technical_failure_stays_ready_with_warning(
     postgres_session, tmp_path
 ):
@@ -938,7 +1178,7 @@ async def test_repair_technical_failure_stays_ready_with_warning(
 
 
 async def test_first_check_technical_failure_stays_ready_with_original_draft(
-    postgres_session, tmp_path
+    postgres_session, tmp_path, caplog
 ):
     plan = _plan()
     draft = _summary_draft(plan)
@@ -960,6 +1200,7 @@ async def test_first_check_technical_failure_stays_ready_with_original_draft(
     )
     _script_topics_success(fake, plan=plan)
     protocol = await _add_protocol(postgres_session)
+    caplog.set_level(logging.WARNING, logger="app.services.post_pipeline")
     await PostPipeline(fake, output_dir=tmp_path).run(protocol, postgres_session)
 
     summary, haushalt, radweg = await _posts(postgres_session, protocol)
@@ -980,6 +1221,21 @@ async def test_first_check_technical_failure_stays_ready_with_original_draft(
         "repaired": False,
         "repair_attempts": 0,
     }
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "app.services.post_pipeline"
+        and record.levelno == logging.WARNING
+    ]
+    assert any(
+        f"post {summary.id}" in message
+        and "summary" in message
+        and "passed=False" in message
+        and "checked=False" in message
+        and "repair_attempts=0" in message
+        and "Technischer Fehler bei der Faktenprüfung" in message
+        for message in messages
+    )
     assert summary.caption.startswith(f"{CAPTION_FIRST_LINE}\n")
     assert summary.content_markdown.startswith(f"# {draft.cover_title}")
     assert await _slides(postgres_session, summary)

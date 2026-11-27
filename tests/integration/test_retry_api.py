@@ -64,7 +64,7 @@ async def test_retry_endpoint_returns_the_same_full_shape_as_get_post(
     data = retry_response.json()
     assert data["status"] == "ready"
     assert data["failed_step"] is None
-    assert data["review_required"] is False
+    assert "review_required" not in data
     assert data["caption"].startswith(CAPTION_FIRST_LINE)
     assert data["slides"]
     assert data["assets"]
@@ -107,6 +107,9 @@ async def test_retry_endpoint_clears_a_fact_check_warning(
             retry_response = await client.post(
                 f"/api/posts/{summary.id}/retry"
             )
+            after_response = await client.get(
+                f"/api/protocols/{protocol.id}/posts"
+            )
     finally:
         app.dependency_overrides.clear()
 
@@ -120,7 +123,7 @@ async def test_retry_endpoint_clears_a_fact_check_warning(
     data = retry_response.json()
     assert data["status"] == "ready"
     assert data["failed_step"] is None
-    assert data["review_required"] is False
+    assert "review_required" not in data
     assert data["fact_check_json"] == {
         "passed": True,
         "checked": True,
@@ -128,6 +131,11 @@ async def test_retry_endpoint_clears_a_fact_check_warning(
         "repaired": False,
         "repair_attempts": 0,
     }
+    assert after_response.status_code == 200
+    after_summary = next(
+        post for post in after_response.json() if post["id"] == summary.id
+    )
+    assert after_summary["review_required"] is False
     retry_roles = [call.role for call in fake.calls[start:]]
     assert "summary_writer" not in retry_roles
     assert retry_roles[0] == "summary_fact_check"

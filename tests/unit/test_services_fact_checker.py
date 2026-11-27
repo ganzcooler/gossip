@@ -12,6 +12,8 @@ from app.core.post_models import (
 from app.services.fact_checker import (
     enforce_fact_check,
     fact_check_json,
+    fact_check_passed,
+    review_required,
 )
 from app.services.llm_client import (
     LLMAuthenticationError,
@@ -141,6 +143,39 @@ async def test_issues_trigger_one_repair_and_a_second_check():
     assert repaired.cover_title in fake.calls[2].prompt
     assert BRIEFS[0].point in fake.calls[2].prompt
     assert PROTOCOL_TEXT in fake.calls[2].prompt
+
+
+async def test_style_finding_uses_the_same_repair_and_recheck_loop():
+    draft = _draft()
+    repaired = _draft(body="z" * 120)
+    issue = (
+        "Zitat: Der Rat hat den Haushalt beschlossen | "
+        "Befund: Der Befund ist zu knapp und ohne Kontext | "
+        "Korrektur: Auf den Beschluss und die Folgen verweisen"
+    )
+    fake = FakeLLMClient(
+        json_responses={
+            "summary_fact_check": [
+                FactCheckResult(issues=[issue]),
+                FactCheckResult(issues=[]),
+            ],
+            "summary_repair": [repaired],
+        }
+    )
+
+    outcome = await _gate(draft, fake)
+
+    assert outcome.draft == repaired
+    assert outcome.passed is True
+    assert outcome.checked is True
+    assert outcome.repaired is True
+    assert outcome.repair_attempts == 1
+    assert [call.role for call in fake.calls] == [
+        "summary_fact_check",
+        "summary_repair",
+        "summary_fact_check",
+    ]
+    assert issue in fake.calls[1].prompt
 
 
 async def test_two_successful_repairs_then_pass_record_two_attempts():
@@ -443,3 +478,21 @@ def test_fact_check_json_always_emits_all_five_keys():
         "repaired": True,
         "repair_attempts": 2,
     }
+
+
+@pytest.mark.parametrize(
+    ("report", "passed", "required"),
+    [
+        ({"passed": True, "checked": True}, True, False),
+        ({"passed": False, "checked": True}, False, True),
+        ({"passed": False, "checked": False}, False, True),
+        ({"passed": True, "checked": False}, True, True),
+        ({}, False, False),
+        (None, False, False),
+    ],
+)
+def test_persisted_report_predicates_share_one_contract(
+    report, passed, required
+):
+    assert fact_check_passed(report) is passed
+    assert review_required(report) is required
