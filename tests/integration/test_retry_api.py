@@ -4,11 +4,13 @@ import httpx
 import pytest
 
 from app.api.routes import get_post_pipeline
+from app.core.post_models import CaptionDraft, FactCheckResult, VisualPrompts
 from app.database import get_db
 from app.main import app
 from app.services.caption_writer import CAPTION_FIRST_LINE
 from app.services.llm_client import LLMSchemaError
 from tests.integration.test_post_retry import (
+    _cover_png_bytes,
     _plan,
     _plan_with_slugs,
     _posts,
@@ -62,10 +64,73 @@ async def test_retry_endpoint_returns_the_same_full_shape_as_get_post(
     data = retry_response.json()
     assert data["status"] == "ready"
     assert data["failed_step"] is None
+    assert data["review_required"] is False
     assert data["caption"].startswith(CAPTION_FIRST_LINE)
     assert data["slides"]
     assert data["assets"]
     assert missing_response.status_code == 404
+
+
+async def test_retry_endpoint_clears_a_fact_check_warning(
+    postgres_session, tmp_path
+):
+    plan = _plan()
+    fake = FakeLLMClient()
+    protocol, pipeline, posts = await _run_success(
+        postgres_session,
+        tmp_path,
+        fake,
+        plan,
+        summary_fact_check=[LLMSchemaError("first check failed")],
+    )
+    summary, _ = posts
+    assert summary.fact_check_json["passed"] is False
+
+    fake.script_json("summary_fact_check", FactCheckResult(issues=[]))
+    fake.script_json("caption_writer", CaptionDraft(body="Neue Caption"))
+    fake.script_json(
+        "summary_visual_prompts",
+        VisualPrompts(cover_prompt="Neue ruhige Szene am Ortsrand."),
+    )
+    fake.script_image("summary_cover", _cover_png_bytes())
+    start = len(fake.calls)
+
+    _override(postgres_session, pipeline)
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as client:
+            before_response = await client.get(
+                f"/api/protocols/{protocol.id}/posts"
+            )
+            retry_response = await client.post(
+                f"/api/posts/{summary.id}/retry"
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert before_response.status_code == 200
+    before_summary = next(
+        post for post in before_response.json() if post["id"] == summary.id
+    )
+    assert before_summary["review_required"] is True
+
+    assert retry_response.status_code == 200
+    data = retry_response.json()
+    assert data["status"] == "ready"
+    assert data["failed_step"] is None
+    assert data["review_required"] is False
+    assert data["fact_check_json"] == {
+        "passed": True,
+        "checked": True,
+        "issues": [],
+        "repaired": False,
+        "repair_attempts": 0,
+    }
+    retry_roles = [call.role for call in fake.calls[start:]]
+    assert "summary_writer" not in retry_roles
+    assert retry_roles[0] == "summary_fact_check"
 
 
 async def test_reprocess_endpoint_reports_plan_counts_and_statuses(

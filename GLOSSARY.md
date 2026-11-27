@@ -69,7 +69,7 @@ A short exact quote or precise section label from the Protokoll used to retrieve
 _Avoid_: Anker, Zitat, Referenz
 
 **Faktenprüfung**:
-The gate that compares a draft against the retrieved source excerpts from the Protokoll and reports unsupported, wrong, or inadmissible claims.
+The corrective check that compares a draft against the full Protokoll, reports Prüfbefunde with an exact quote, finding and correction, and drives up to two Korrektur rounds. Unresolved or unavailable checks are recorded in `fact_check_json` and surfaced as `review_required` without blocking the Beitrag.
 _Avoid_: Fact Check, QA
 
 **Artefaktprüfung**:
@@ -81,7 +81,7 @@ The list of objections a check returns for one artifact; an empty Prüfbefund me
 _Avoid_: Fehlerliste, Issue-Liste
 
 **Freigabe**:
-The human decision to use a flagged artifact despite its Prüfbefund, so the Beitrag can be rendered with it.
+The human decision to use a flagged image despite its Artefaktprüfung finding, so the Beitrag can be rendered with it. Freigabe is reserved for the Artefaktprüfung and does not apply to Faktenprüfung warnings.
 _Avoid_: Approval, Go, Okay
 
 **Caption**:

@@ -3,6 +3,7 @@
 from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.database import get_db
@@ -30,6 +31,7 @@ def _post(**overrides):
         "caption": CAPTION_FIRST_LINE,
         "status": "ready",
         "failed_step": None,
+        "fact_check_json": None,
         "created_at": datetime(2024, 1, 15, 10, 0, 0),
         "updated_at": datetime(2024, 1, 15, 11, 0, 0),
         "slides": [],
@@ -78,6 +80,7 @@ def test_list_protocol_posts_returns_compact_posts():
             "failed_step": None,
             "caption": CAPTION_FIRST_LINE,
             "slide_count": 3,
+            "review_required": False,
             "created_at": "2024-01-15T10:00:00",
             "updated_at": "2024-01-15T11:00:00",
         },
@@ -92,10 +95,45 @@ def test_list_protocol_posts_returns_compact_posts():
             "failed_step": "writer",
             "caption": CAPTION_FIRST_LINE,
             "slide_count": 1,
+            "review_required": False,
             "created_at": "2024-01-15T10:00:00",
             "updated_at": "2024-01-15T11:00:00",
         },
     ]
+
+
+@pytest.mark.parametrize(
+    ("fact_check_json", "expected"),
+    [
+        ({"passed": False, "checked": True}, True),
+        ({"passed": False, "checked": False}, True),
+        ({"passed": True, "checked": True}, False),
+        ({"passed": True, "checked": False}, True),
+        (None, False),
+        ({}, False),
+    ],
+)
+def test_list_protocol_posts_review_required_flag(
+    fact_check_json, expected
+):
+    protocol_result = MagicMock()
+    protocol_result.scalar_one_or_none.return_value = 7
+    posts_result = MagicMock()
+    posts_result.scalars.return_value.all.return_value = [
+        _post(fact_check_json=fact_check_json)
+    ]
+
+    mock_session = AsyncMock()
+    mock_session.execute.side_effect = [protocol_result, posts_result]
+    _override_db(mock_session)
+
+    try:
+        response = client.get("/api/protocols/7/posts")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    assert response.json()[0]["review_required"] is expected
 
 
 def test_list_protocol_posts_returns_404_for_unknown_protocol():
@@ -197,6 +235,7 @@ def test_get_post_returns_slides_and_assets():
         "created_at": "2024-01-15T10:00:00",
         "updated_at": "2024-01-15T11:00:00",
         "slide_count": 2,
+        "review_required": False,
         "slides": [
             {
                 "id": 10,

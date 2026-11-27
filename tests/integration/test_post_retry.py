@@ -259,10 +259,20 @@ def _cover_png_bytes() -> bytes:
     return buffer.getvalue()
 
 
-def _script_full_success(fake: FakeLLMClient, plan: EditorialPlan) -> None:
+def _script_full_success(
+    fake: FakeLLMClient,
+    plan: EditorialPlan,
+    *,
+    summary_fact_check: object | list[object] | tuple[object, ...] | None = None,
+) -> None:
     fake.script_json("planner", plan)
     fake.script_json("summary_writer", _summary_draft(plan))
-    fake.script_json("summary_fact_check", FactCheckResult(issues=[]))
+    if summary_fact_check is None:
+        summary_fact_check = FactCheckResult(issues=[])
+    if isinstance(summary_fact_check, (list, tuple)):
+        fake.script_json("summary_fact_check", *summary_fact_check)
+    else:
+        fake.script_json("summary_fact_check", summary_fact_check)
     fake.script_json("caption_writer", CaptionDraft(body="Caption"))
     fake.script_json(
         "summary_visual_prompts",
@@ -552,14 +562,20 @@ async def _simulate_failure(
     await session.commit()
 
 
-async def _run_success(session, tmp_path, fake: FakeLLMClient, plan: EditorialPlan):
-    _script_full_success(fake, plan)
+async def _run_success(
+    session,
+    tmp_path,
+    fake: FakeLLMClient,
+    plan: EditorialPlan,
+    *,
+    summary_fact_check: object | list[object] | tuple[object, ...] | None = None,
+):
+    _script_full_success(fake, plan, summary_fact_check=summary_fact_check)
     protocol = await _protocol(session)
     pipeline = PostPipeline(fake, output_dir=tmp_path)
     await pipeline.run(protocol, session)
     posts = await _posts(session, protocol)
     return protocol, pipeline, posts
-
 
 @pytest.mark.parametrize("stage", list(SUMMARY_STAGE_ROLES))
 async def test_summary_retry_resumes_from_failed_step(
@@ -663,6 +679,173 @@ async def test_retry_organ_resolves_again_and_resumes_at_writer(
     roles = [call.role for call in pipeline.llm_client.calls[start:]]
     assert roles == SUMMARY_STAGE_ROLES["writer"]
     assert result.status == "ready"
+
+
+async def test_retry_rechecks_a_warning_from_the_cached_draft(
+    postgres_session, tmp_path
+):
+    plan = _plan()
+    fake = FakeLLMClient()
+    protocol, pipeline, posts = await _run_success(
+        postgres_session,
+        tmp_path,
+        fake,
+        plan,
+        summary_fact_check=[LLMSchemaError("first check returned bad JSON")],
+    )
+    summary, topic = posts
+
+    assert summary.status == "ready"
+    assert summary.fact_check_json == {
+        "passed": False,
+        "checked": False,
+        "issues": [
+            "Technischer Fehler bei der Faktenprüfung: "
+            "first check returned bad JSON"
+        ],
+        "repaired": False,
+        "repair_attempts": 0,
+    }
+    cached_draft = summary.content_json["draft"]
+    old_caption = summary.caption
+    old_slide_ids = {
+        slide.id for slide in await _slides(postgres_session, summary)
+    }
+    old_prompt = (await _assets(postgres_session, summary))[0].prompt
+
+    fake.script_json("summary_fact_check", FactCheckResult(issues=[]))
+    fake.script_json("caption_writer", CaptionDraft(body="Neue Caption"))
+    fake.script_json(
+        "summary_visual_prompts",
+        VisualPrompts(cover_prompt="Neue ruhige Szene am Ortsrand."),
+    )
+    fake.script_image("summary_cover", _cover_png_bytes())
+    start = len(fake.calls)
+
+    result = await pipeline.retry_post(summary, postgres_session)
+
+    retry_roles = [call.role for call in fake.calls[start:]]
+    assert retry_roles == SUMMARY_STAGE_ROLES["fact_check"]
+    assert "summary_writer" not in retry_roles
+    assert "planner" not in retry_roles
+    assert cached_draft["cover_title"] in fake.calls[start].prompt
+
+    summary = await _reload_post(postgres_session, summary.id)
+    topic = await _reload_post(postgres_session, topic.id)
+    assert result.status == "ready"
+    assert summary.status == "ready"
+    assert summary.failed_step is None
+    assert summary.error is None
+    assert summary.content_json["draft"] == cached_draft
+    assert summary.fact_check_json == {
+        "passed": True,
+        "checked": True,
+        "issues": [],
+        "repaired": False,
+        "repair_attempts": 0,
+    }
+    assert summary.caption.startswith(CAPTION_FIRST_LINE)
+    assert summary.caption != old_caption
+    new_slides = await _slides(postgres_session, summary)
+    assert new_slides
+    assert {slide.id for slide in new_slides}.isdisjoint(old_slide_ids)
+    assets = await _assets(postgres_session, summary)
+    assert len(assets) == 1
+    assert assets[0].status == "ready"
+    assert assets[0].path is not None
+    assert assets[0].prompt != old_prompt
+    assert topic.status == "ready"
+    assert protocol.processed is True
+
+
+async def test_retry_recheck_repairs_the_draft_again_and_rebuilds_visuals(
+    postgres_session, tmp_path
+):
+    plan = _plan()
+    issue = "Zitat: Zwischenstand | Befund: nicht belegt | Korrektur: streichen"
+    first_repair = _summary_draft(plan)
+    first_repair.points[0].body = (
+        "Erste Korrektur des Beschlusses. " * 4
+    )[:120].ljust(120, "x")
+    latest_repair = _summary_draft(plan)
+    latest_repair.cover_title = "Zwischenstand"
+    latest_repair.points[0].body = (
+        "Zweite Korrektur des Beschlusses. " * 4
+    )[:120].ljust(120, "x")
+    fake = FakeLLMClient()
+    fake.script_json("summary_repair", first_repair, latest_repair)
+    protocol, pipeline, posts = await _run_success(
+        postgres_session,
+        tmp_path,
+        fake,
+        plan,
+        summary_fact_check=[
+            FactCheckResult(issues=[issue]),
+            FactCheckResult(issues=[issue]),
+            FactCheckResult(issues=[issue]),
+        ],
+    )
+    summary, _ = posts
+    assert summary.status == "ready"
+    assert summary.content_json["draft"]["cover_title"] == "Zwischenstand"
+    assert summary.fact_check_json == {
+        "passed": False,
+        "checked": True,
+        "issues": [issue],
+        "repaired": True,
+        "repair_attempts": 2,
+    }
+
+    corrected = _summary_draft(plan)
+    corrected.cover_title = "Endlich belegt"
+    corrected.points[0].body = (
+        "Dritte Korrektur ist belegt. " * 4
+    )[:120].ljust(120, "x")
+    fake.script_json(
+        "summary_fact_check",
+        FactCheckResult(issues=[issue]),
+        FactCheckResult(issues=[]),
+    )
+    fake.script_json("summary_repair", corrected)
+    fake.script_json("caption_writer", CaptionDraft(body="Neue Caption"))
+    fake.script_json(
+        "summary_visual_prompts",
+        VisualPrompts(cover_prompt="Neue ruhige Szene am Ortsrand."),
+    )
+    fake.script_image("summary_cover", _cover_png_bytes())
+    start = len(fake.calls)
+
+    result = await pipeline.retry_post(summary, postgres_session)
+
+    retry_roles = [call.role for call in fake.calls[start:]]
+    assert retry_roles == SUMMARY_STAGE_ROLES["repair"]
+    assert "summary_writer" not in retry_roles
+    assert len(fake.calls_for("summary_repair")) == 3
+
+    summary = await _reload_post(postgres_session, summary.id)
+    assert result.status == "ready"
+    assert summary.status == "ready"
+    assert summary.failed_step is None
+    assert summary.title == "Endlich belegt"
+    assert summary.content_json["draft"]["cover_title"] == "Endlich belegt"
+    assert summary.content_json["draft"]["points"][0]["body"] == (
+        corrected.points[0].body
+    )
+    assert summary.fact_check_json == {
+        "passed": True,
+        "checked": True,
+        "issues": [],
+        "repaired": True,
+        "repair_attempts": 1,
+    }
+    slides = await _slides(postgres_session, summary)
+    assert slides[1].body == corrected.points[0].body
+    caption_call = fake.calls_for("caption_writer")[-1]
+    assert corrected.cover_title in caption_call.prompt
+    visual_call = fake.calls_for("summary_visual_prompts")[-1]
+    assert corrected.cover_title in visual_call.prompt
+    assert summary.caption.startswith(CAPTION_FIRST_LINE)
+    assert protocol.processed is True
 
 
 async def test_retry_source_retrieval_retrieves_anchors_then_writes(
