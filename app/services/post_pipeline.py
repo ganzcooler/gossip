@@ -45,7 +45,6 @@ from app.services.caption_writer import (
 from app.services.editorial_planner import plan_protocol
 from app.services.fact_checker import (
     FactCheckError,
-    FactCheckFailedError,
     fact_check_json,
     enforce_fact_check,
 )
@@ -1040,9 +1039,9 @@ class PostPipeline:
             except FactCheckError as exc:
                 post.fact_check_json = fact_check_json(
                     passed=False,
+                    checked=False,
                     issues=exc.issues or [str(exc)],
-                    repaired=isinstance(exc, FactCheckFailedError)
-                    or exc.step == "repair",
+                    repair_attempts=1 if exc.step == "repair" else 0,
                 )
                 await self._fail_post(db, post, exc.step, exc)
                 return None
@@ -1061,9 +1060,11 @@ class PostPipeline:
                     await self._fail_post(db, post, "slide_composer", exc)
                     return None
             post.fact_check_json = fact_check_json(
-                passed=True,
+                passed=outcome.passed,
+                checked=outcome.checked,
                 issues=outcome.issues,
                 repaired=outcome.repaired,
+                repair_attempts=outcome.repair_attempts,
             )
             await self._persist_post_content_state(
                 db,
@@ -1448,9 +1449,9 @@ class PostPipeline:
             except FactCheckError as exc:
                 post.fact_check_json = fact_check_json(
                     passed=False,
+                    checked=False,
                     issues=exc.issues or [str(exc)],
-                    repaired=isinstance(exc, FactCheckFailedError)
-                    or exc.step == "repair",
+                    repair_attempts=1 if exc.step == "repair" else 0,
                 )
                 await self._fail_post(db, post, exc.step, exc)
                 return None
@@ -1469,9 +1470,11 @@ class PostPipeline:
                     await self._fail_post(db, post, "slide_composer", exc)
                     return None
             post.fact_check_json = fact_check_json(
-                passed=True,
+                passed=outcome.passed,
+                checked=outcome.checked,
                 issues=outcome.issues,
                 repaired=outcome.repaired,
+                repair_attempts=outcome.repair_attempts,
             )
             await self._persist_post_content_state(
                 db,

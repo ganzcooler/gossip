@@ -1,10 +1,12 @@
-"""Shared hard Faktenprüfung gate with one repair attempt.
+"""Bounded, non-blocking Faktenprüfung correction loop.
 
 Summary and topic content paths call the same functions with distinct role
-names. The gate is deliberately not advisory: remaining issues after repair
-raise :class:`FactCheckFailedError`. The check and repair calls receive the
-draft, the relevant briefs, the Quellenanker excerpts and the full protocol
-text so the model can verify statements beyond the retrieved excerpts.
+names. A red check starts at most two Korrektur rounds, each followed by a
+fresh check. A still-red final check returns the latest repaired draft with the
+open Prüfbefunde; content findings never fail the Beitrag. The check and repair
+calls receive the draft, the relevant briefs, the Quellenanker excerpts and the
+full protocol text so the model can verify statements beyond the retrieved
+excerpts.
 """
 
 from __future__ import annotations
@@ -34,15 +36,18 @@ DEFAULT_REPAIR_ROLE = "repair"
 
 @dataclass(frozen=True)
 class FactCheckOutcome:
-    """The draft that passed the gate and the repair metadata."""
+    """The draft to persist and the independent fact-check metadata."""
 
     draft: BaseModel
+    passed: bool = False
+    checked: bool = False
     repaired: bool = False
+    repair_attempts: int = 0
     issues: tuple[str, ...] = field(default_factory=tuple)
 
 
 class FactCheckError(Exception):
-    """A fact-check, repair, or second-check call could not complete."""
+    """A technical fact-check or repair call could not complete."""
 
     def __init__(
         self,
@@ -54,10 +59,6 @@ class FactCheckError(Exception):
         super().__init__(message)
         self.step = step
         self.issues = list(issues)
-
-
-class FactCheckFailedError(FactCheckError):
-    """Issues remained after the single repair attempt."""
 
 
 async def _generate(
@@ -147,11 +148,13 @@ async def enforce_fact_check(
     fact_check_role: str = DEFAULT_FACT_CHECK_ROLE,
     repair_role: str = DEFAULT_REPAIR_ROLE,
 ) -> FactCheckOutcome:
-    """Run the fact-check gate; one repair, one re-check, then pass or fail.
+    """Run the bounded correction loop and return the draft to persist.
 
-    ``FactCheckError`` (with ``.step`` set to ``fact_check`` or ``repair``)
-    means a call could not complete. ``FactCheckFailedError`` means the draft
-    still has issues after repair; the issues are attached to the error.
+    The first check runs against ``draft``. A red check starts at most two
+    Korrektur rounds, each followed by a fresh check. A still-red final check
+    returns the latest repaired draft with the open Prüfbefunde instead of
+    raising. ``FactCheckError`` (with ``.step`` set to ``fact_check`` or
+    ``repair``) means a technical call failure could not complete.
     """
     result = await _check(
         draft,
@@ -162,49 +165,68 @@ async def enforce_fact_check(
         role=fact_check_role,
     )
     if result.passed:
-        return FactCheckOutcome(draft=draft)
-
-    repaired_draft = await _repair(
-        draft,
-        result.issues,
-        excerpts,
-        llm,
-        briefs=briefs,
-        protocol_text=protocol_text,
-        role=repair_role,
-        draft_schema=draft_schema,
-    )
-    second = await _check(
-        repaired_draft,
-        excerpts,
-        llm,
-        briefs=briefs,
-        protocol_text=protocol_text,
-        role=fact_check_role,
-    )
-    if not second.passed:
-        raise FactCheckFailedError(
-            "Faktenprüfung failed after repair: "
-            + "; ".join(second.issues),
-            step="fact_check",
-            issues=second.issues,
+        return FactCheckOutcome(
+            draft=draft,
+            passed=True,
+            checked=True,
         )
 
+    current = draft
+    repair_attempts = 0
+    while repair_attempts < 2:
+        current = await _repair(
+            current,
+            result.issues,
+            excerpts,
+            llm,
+            briefs=briefs,
+            protocol_text=protocol_text,
+            role=repair_role,
+            draft_schema=draft_schema,
+        )
+        repair_attempts += 1
+        result = await _check(
+            current,
+            excerpts,
+            llm,
+            briefs=briefs,
+            protocol_text=protocol_text,
+            role=fact_check_role,
+        )
+        if result.passed:
+            return FactCheckOutcome(
+                draft=current,
+                passed=True,
+                checked=True,
+                repaired=True,
+                repair_attempts=repair_attempts,
+            )
+
     return FactCheckOutcome(
-        draft=repaired_draft,
+        draft=current,
+        passed=False,
+        checked=True,
         repaired=True,
-        issues=(),
+        repair_attempts=repair_attempts,
+        issues=tuple(result.issues),
     )
 
 
 def fact_check_json(
-    *, passed: bool, issues: Sequence[str] = (), repaired: bool = False
+    *,
+    passed: bool,
+    checked: bool,
+    issues: Sequence[str] = (),
+    repaired: bool = False,
+    repair_attempts: int = 0,
 ) -> dict[str, Any]:
     """Build the deterministic ``post.fact_check_json`` payload."""
     return {
         "passed": passed,
+        "checked": checked,
         "issues": list(issues),
         "repaired": repaired,
+        "repair_attempts": repair_attempts,
     }
 
 
@@ -212,7 +234,6 @@ __all__ = [
     "DEFAULT_FACT_CHECK_ROLE",
     "DEFAULT_REPAIR_ROLE",
     "FactCheckError",
-    "FactCheckFailedError",
     "FactCheckOutcome",
     "enforce_fact_check",
     "fact_check_json",

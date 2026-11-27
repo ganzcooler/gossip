@@ -360,8 +360,10 @@ async def test_pipeline_persists_summary_content_slides_caption_and_alt_texts(
     assert "getfile.asp?id=1" in summary.caption
     assert summary.fact_check_json == {
         "passed": True,
+        "checked": True,
         "issues": [],
         "repaired": False,
+        "repair_attempts": 0,
     }
 
     slides = await _slides(postgres_session, summary)
@@ -793,22 +795,39 @@ async def test_summary_writer_failure_marks_only_the_summary_failed(
     ]
 
 
-async def test_remaining_fact_check_issues_fail_at_fact_check_after_one_repair(
+async def test_red_summary_after_two_repairs_stays_ready_with_warning(
     postgres_session, tmp_path
 ):
     plan = _plan()
-    draft = _summary_draft(plan)
-    issues = ["Die Zahl 12 ist in den Quellen nicht belegt."]
+    original = _summary_draft(plan)
+    first_repair = _summary_draft(plan)
+    first_repair.points[0].body = (
+        "Der erste korrigierte Beschluss ist belegt. " * 4
+    )[:120].ljust(120, "x")
+    latest_repair = _summary_draft(plan)
+    latest_repair.points[0].body = (
+        "Der zweite korrigierte Beschluss ist belegt. " * 4
+    )[:120].ljust(120, "x")
+    issues = [
+        "Zitat: Die Zahl 12 | Befund: nicht im Protokoll | "
+        "Korrektur: Zahl streichen"
+    ]
     fake = FakeLLMClient(
         json_responses={
             "planner": [plan],
-            "summary_writer": [draft],
+            "summary_writer": [original],
             "summary_fact_check": [
-                FactCheckResult(issues=issues),
+                FactCheckResult(issues=[issues[0]]),
+                FactCheckResult(issues=[issues[0]]),
                 FactCheckResult(issues=issues),
             ],
-            "summary_repair": [draft],
-        }
+            "summary_repair": [first_repair, latest_repair],
+            "caption_writer": [CaptionDraft(body="Der Rat hat entschieden.")],
+            "summary_visual_prompts": [
+                VisualPrompts(cover_prompt="Weite, ruhige Szene am Ortsrand.")
+            ],
+        },
+        image_responses={"summary_cover": [_cover_png_bytes()]},
     )
     _script_topics_success(fake, plan=plan)
     protocol = await _add_protocol(postgres_session)
@@ -818,46 +837,45 @@ async def test_remaining_fact_check_issues_fail_at_fact_check_after_one_repair(
 
     summary, haushalt, radweg = await _posts(postgres_session, protocol)
 
-    assert summary.status == "failed"
-    assert summary.failed_step == "fact_check"
-    assert issues[0] in summary.error
-    assert summary.fact_check_json["passed"] is False
-    assert summary.fact_check_json["issues"] == issues
+    assert summary.status == "ready"
+    assert summary.failed_step is None
+    assert summary.error is None
+    assert summary.content_json["draft"]["points"][0]["body"] == (
+        latest_repair.points[0].body
+    )
+    assert summary.fact_check_json == {
+        "passed": False,
+        "checked": True,
+        "issues": issues,
+        "repaired": True,
+        "repair_attempts": 2,
+    }
+    assert summary.caption.startswith(f"{CAPTION_FIRST_LINE}\n")
+    assert summary.content_markdown.startswith(f"# {latest_repair.cover_title}")
+    slides = await _slides(postgres_session, summary)
+    assert slides[1].body == latest_repair.points[0].body
+    assets = await _assets(postgres_session, summary)
+    assert len(assets) == 1
+    assert assets[0].status == "ready"
+    assert assets[0].path is not None
     assert haushalt.status == "ready"
     assert radweg.status == "ready"
-    assert [post.status for post in result.posts] == ["failed", "ready", "ready"]
-    assert [call.role for call in fake.calls] == [
+    assert [post.status for post in result.posts] == ["ready", "ready", "ready"]
+    assert [call.role for call in fake.calls[:8]] == [
         "planner",
         "summary_writer",
         "summary_fact_check",
         "summary_repair",
         "summary_fact_check",
-        "topic_writer",
-        "topic_fact_check",
+        "summary_repair",
+        "summary_fact_check",
         "caption_writer",
-        "topic_kicker_choice",
-        "topic_kicker_choice",
-        "topic_visual_prompts",
-        "topic_cover",
-        "topic_cover_artifact_check",
-        "topic_pair_art",
-        "topic_pair_art_artifact_check",
-        "topic_pair_art",
-        "topic_pair_art_artifact_check",
-        "topic_writer",
-        "topic_fact_check",
-        "caption_writer",
-        "topic_kicker_choice",
-        "topic_kicker_choice",
-        "topic_visual_prompts",
-        "topic_cover",
-        "topic_cover_artifact_check",
-        "topic_pair_art",
-        "topic_pair_art_artifact_check",
-        "topic_pair_art",
-        "topic_pair_art_artifact_check",
     ]
+    assert len(fake.calls_for("summary_fact_check")) == 3
+    assert len(fake.calls_for("summary_repair")) == 2
     assert issues[0] in fake.calls[3].prompt
+    assert first_repair.points[0].body in fake.calls[5].prompt
+    assert latest_repair.points[0].body in fake.calls[6].prompt
 
 
 async def test_repair_call_failure_records_the_repair_step(
@@ -882,6 +900,9 @@ async def test_repair_call_failure_records_the_repair_step(
     assert summary.status == "failed"
     assert summary.failed_step == "repair"
     assert "repair returned bad JSON" in summary.error
+    assert summary.fact_check_json["passed"] is False
+    assert summary.fact_check_json["checked"] is False
+    assert summary.fact_check_json["repair_attempts"] == 1
     assert haushalt.status == "ready"
     assert radweg.status == "ready"
 
@@ -1093,6 +1114,61 @@ async def test_successful_repair_recomposes_the_summary_from_the_repaired_draft(
     assert slides[1].body == repaired.points[0].body
     assert summary.fact_check_json == {
         "passed": True,
+        "checked": True,
         "issues": [],
         "repaired": True,
+        "repair_attempts": 1,
     }
+
+
+async def test_two_successful_repairs_then_pass_records_two_attempts(
+    postgres_session, tmp_path
+):
+    plan = _plan()
+    original = _summary_draft(plan)
+    first_repair = _summary_draft(plan)
+    first_repair.points[0].body = (
+        "Der erste korrigierte Beschluss ist belegt. " * 4
+    )[:120].ljust(120, "x")
+    latest_repair = _summary_draft(plan)
+    latest_repair.points[0].body = (
+        "Der zweite korrigierte Beschluss ist belegt. " * 4
+    )[:120].ljust(120, "x")
+    fake = FakeLLMClient(
+        json_responses={
+            "planner": [plan],
+            "summary_writer": [original],
+            "summary_fact_check": [
+                FactCheckResult(issues=["Erster Befund"]),
+                FactCheckResult(issues=["Zweiter Befund"]),
+                FactCheckResult(issues=[]),
+            ],
+            "summary_repair": [first_repair, latest_repair],
+            "caption_writer": [CaptionDraft(body="Der Rat hat entschieden.")],
+            "summary_visual_prompts": [
+                VisualPrompts(cover_prompt="Weite, ruhige Szene am Ortsrand.")
+            ],
+        },
+        image_responses={"summary_cover": [_cover_png_bytes()]},
+    )
+    _script_topics_success(fake, plan=plan)
+    protocol = await _add_protocol(postgres_session)
+    await PostPipeline(fake, output_dir=tmp_path).run(protocol, postgres_session)
+
+    summary, _, _ = await _posts(postgres_session, protocol)
+    slides = await _slides(postgres_session, summary)
+
+    assert summary.status == "ready"
+    assert summary.content_json["draft"]["points"][0]["body"] == (
+        latest_repair.points[0].body
+    )
+    assert slides[1].body == latest_repair.points[0].body
+    assert summary.fact_check_json == {
+        "passed": True,
+        "checked": True,
+        "issues": [],
+        "repaired": True,
+        "repair_attempts": 2,
+    }
+    assert len(fake.calls_for("summary_fact_check")) == 3
+    assert len(fake.calls_for("summary_repair")) == 2
