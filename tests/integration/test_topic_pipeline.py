@@ -606,7 +606,7 @@ async def test_topic_caption_failure_records_the_caption_step(
     assert radweg.status == "ready"
 
 
-async def test_topic_repair_call_failure_records_the_repair_step(
+async def test_topic_repair_call_failure_stays_ready_with_warning(
     postgres_session, tmp_path
 ):
     plan = _plan()
@@ -627,25 +627,40 @@ async def test_topic_repair_call_failure_records_the_repair_step(
             ],
             "caption_writer": [
                 CaptionDraft(body="Caption Summary"),
+                CaptionDraft(body="Caption Haushalt"),
                 CaptionDraft(body="Caption Radweg"),
             ],
         }
     )
     _script_topic_visuals(
-        fake, [_topic_draft(plan.topic_briefs[1])]
+        fake, [_topic_draft(brief) for brief in plan.topic_briefs]
     )
 
     protocol, _ = await _run(postgres_session, tmp_path, plan, fake)
     summary, haushalt, radweg = await _posts(postgres_session, protocol)
 
     assert summary.status == "ready"
-    assert haushalt.status == "failed"
-    assert haushalt.failed_step == "repair"
-    assert "repair returned bad JSON" in haushalt.error
-    assert haushalt.fact_check_json["passed"] is False
-    assert haushalt.fact_check_json["checked"] is False
-    assert haushalt.fact_check_json["repair_attempts"] == 1
+    assert haushalt.status == "ready"
+    assert haushalt.failed_step is None
+    assert haushalt.error is None
+    assert haushalt.content_json["draft"]["title"] == (
+        _topic_draft(plan.topic_briefs[0]).title
+    )
+    assert haushalt.fact_check_json == {
+        "passed": False,
+        "checked": True,
+        "issues": [
+            "Ein Problem",
+            "Technischer Fehler bei der Korrektur: repair returned bad JSON",
+        ],
+        "repaired": False,
+        "repair_attempts": 1,
+    }
+    assert haushalt.caption.startswith(f"{CAPTION_FIRST_LINE}\n")
+    assert await _slides(postgres_session, haushalt)
     assert radweg.status == "ready"
+    assert len(fake.calls_for("topic_fact_check")) == 2
+    assert len(fake.calls_for("topic_repair")) == 1
 
 
 async def test_successful_topic_repair_recomposes_the_topic(

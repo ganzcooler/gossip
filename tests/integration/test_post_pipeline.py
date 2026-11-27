@@ -878,7 +878,7 @@ async def test_red_summary_after_two_repairs_stays_ready_with_warning(
     assert latest_repair.points[0].body in fake.calls[6].prompt
 
 
-async def test_repair_call_failure_records_the_repair_step(
+async def test_repair_technical_failure_stays_ready_with_warning(
     postgres_session, tmp_path
 ):
     plan = _plan()
@@ -889,6 +889,210 @@ async def test_repair_call_failure_records_the_repair_step(
             "summary_writer": [draft],
             "summary_fact_check": [FactCheckResult(issues=["Ein Problem"])],
             "summary_repair": [LLMSchemaError("repair returned bad JSON")],
+            "caption_writer": [
+                CaptionDraft(body="Der Rat hat wichtige Entscheidungen getroffen.")
+            ],
+            "summary_visual_prompts": [
+                VisualPrompts(cover_prompt="Weite, ruhige Szene am Ortsrand.")
+            ],
+        },
+        image_responses={"summary_cover": [_cover_png_bytes()]},
+    )
+    _script_topics_success(fake, plan=plan)
+    protocol = await _add_protocol(postgres_session)
+    await PostPipeline(fake, output_dir=tmp_path).run(protocol, postgres_session)
+
+    summary, haushalt, radweg = await _posts(postgres_session, protocol)
+
+    assert summary.status == "ready"
+    assert summary.failed_step is None
+    assert summary.error is None
+    assert summary.content_json["draft"]["points"][0]["body"] == (
+        draft.points[0].body
+    )
+    assert summary.fact_check_json == {
+        "passed": False,
+        "checked": True,
+        "issues": [
+            "Ein Problem",
+            "Technischer Fehler bei der Korrektur: repair returned bad JSON",
+        ],
+        "repaired": False,
+        "repair_attempts": 1,
+    }
+    assert summary.caption.startswith(f"{CAPTION_FIRST_LINE}\n")
+    assert await _slides(postgres_session, summary)
+    assets = await _assets(postgres_session, summary)
+    assert len(assets) == 1
+    assert assets[0].status == "ready"
+    assert assets[0].path is not None
+    assert haushalt.status == "ready"
+    assert radweg.status == "ready"
+    assert [call.role for call in fake.calls[:5]] == [
+        "planner",
+        "summary_writer",
+        "summary_fact_check",
+        "summary_repair",
+        "caption_writer",
+    ]
+
+
+async def test_first_check_technical_failure_stays_ready_with_original_draft(
+    postgres_session, tmp_path
+):
+    plan = _plan()
+    draft = _summary_draft(plan)
+    fake = FakeLLMClient(
+        json_responses={
+            "planner": [plan],
+            "summary_writer": [draft],
+            "summary_fact_check": [
+                LLMSchemaError("first check returned bad JSON")
+            ],
+            "caption_writer": [
+                CaptionDraft(body="Der Rat hat wichtige Entscheidungen getroffen.")
+            ],
+            "summary_visual_prompts": [
+                VisualPrompts(cover_prompt="Weite, ruhige Szene am Ortsrand.")
+            ],
+        },
+        image_responses={"summary_cover": [_cover_png_bytes()]},
+    )
+    _script_topics_success(fake, plan=plan)
+    protocol = await _add_protocol(postgres_session)
+    await PostPipeline(fake, output_dir=tmp_path).run(protocol, postgres_session)
+
+    summary, haushalt, radweg = await _posts(postgres_session, protocol)
+
+    assert summary.status == "ready"
+    assert summary.failed_step is None
+    assert summary.error is None
+    assert summary.content_json["draft"]["points"][0]["body"] == (
+        draft.points[0].body
+    )
+    assert summary.fact_check_json == {
+        "passed": False,
+        "checked": False,
+        "issues": [
+            "Technischer Fehler bei der Faktenprüfung: "
+            "first check returned bad JSON"
+        ],
+        "repaired": False,
+        "repair_attempts": 0,
+    }
+    assert summary.caption.startswith(f"{CAPTION_FIRST_LINE}\n")
+    assert summary.content_markdown.startswith(f"# {draft.cover_title}")
+    assert await _slides(postgres_session, summary)
+    assets = await _assets(postgres_session, summary)
+    assert len(assets) == 1
+    assert assets[0].status == "ready"
+    assert assets[0].path is not None
+    assert haushalt.status == "ready"
+    assert radweg.status == "ready"
+    assert len(fake.calls_for("summary_fact_check")) == 1
+    assert fake.calls_for("summary_repair") == []
+    assert [call.role for call in fake.calls[:4]] == [
+        "planner",
+        "summary_writer",
+        "summary_fact_check",
+        "caption_writer",
+    ]
+
+
+async def test_final_check_technical_failure_keeps_the_repaired_draft(
+    postgres_session, tmp_path
+):
+    plan = _plan()
+    draft = _summary_draft(plan)
+    repaired = _summary_draft(plan)
+    repaired.points[0].body = (
+        "Der korrigierte Beschluss ist belegt. " * 5
+    )[:120].ljust(120, "x")
+    fake = FakeLLMClient(
+        json_responses={
+            "planner": [plan],
+            "summary_writer": [draft],
+            "summary_fact_check": [
+                FactCheckResult(issues=["Ein Problem"]),
+                LLMSchemaError("final check failed"),
+            ],
+            "summary_repair": [repaired],
+            "caption_writer": [
+                CaptionDraft(body="Der Rat hat wichtige Entscheidungen getroffen.")
+            ],
+            "summary_visual_prompts": [
+                VisualPrompts(cover_prompt="Weite, ruhige Szene am Ortsrand.")
+            ],
+        },
+        image_responses={"summary_cover": [_cover_png_bytes()]},
+    )
+    _script_topics_success(fake, plan=plan)
+    protocol = await _add_protocol(postgres_session)
+    await PostPipeline(fake, output_dir=tmp_path).run(protocol, postgres_session)
+
+    summary, haushalt, radweg = await _posts(postgres_session, protocol)
+
+    assert summary.status == "ready"
+    assert summary.failed_step is None
+    assert summary.content_json["draft"]["points"][0]["body"] == (
+        repaired.points[0].body
+    )
+    assert summary.fact_check_json == {
+        "passed": False,
+        "checked": False,
+        "issues": [
+            "Technischer Fehler bei der Faktenprüfung: final check failed"
+        ],
+        "repaired": True,
+        "repair_attempts": 1,
+    }
+    assert summary.caption.startswith(f"{CAPTION_FIRST_LINE}\n")
+    summary_slides = await _slides(postgres_session, summary)
+    assert summary_slides[1].body == repaired.points[0].body
+    assert haushalt.status == "ready"
+    assert radweg.status == "ready"
+    assert [call.role for call in fake.calls[:6]] == [
+        "planner",
+        "summary_writer",
+        "summary_fact_check",
+        "summary_repair",
+        "summary_fact_check",
+        "caption_writer",
+    ]
+
+
+async def test_summary_fact_check_authentication_failure_propagates(
+    postgres_session, tmp_path
+):
+    plan = _plan()
+    fake = FakeLLMClient(
+        json_responses={
+            "planner": [plan],
+            "summary_writer": [_summary_draft(plan)],
+            "summary_fact_check": [
+                LLMAuthenticationError("Insufficient credits")
+            ],
+        }
+    )
+    protocol = await _add_protocol(postgres_session)
+
+    with pytest.raises(LLMAuthenticationError, match="Insufficient credits"):
+        await PostPipeline(fake, output_dir=tmp_path).run(
+            protocol, postgres_session
+        )
+
+    assert len(fake.calls_for("summary_fact_check")) == 1
+
+
+async def test_unexpected_fact_check_error_fails_the_post_at_fact_check(
+    postgres_session, tmp_path
+):
+    plan = _plan()
+    fake = FakeLLMClient(
+        json_responses={
+            "planner": [plan],
+            "summary_writer": [_summary_draft(plan)],
+            "summary_fact_check": [RuntimeError("fact check broke")],
         }
     )
     _script_topics_success(fake, plan=plan)
@@ -898,11 +1102,8 @@ async def test_repair_call_failure_records_the_repair_step(
     summary, haushalt, radweg = await _posts(postgres_session, protocol)
 
     assert summary.status == "failed"
-    assert summary.failed_step == "repair"
-    assert "repair returned bad JSON" in summary.error
-    assert summary.fact_check_json["passed"] is False
-    assert summary.fact_check_json["checked"] is False
-    assert summary.fact_check_json["repair_attempts"] == 1
+    assert summary.failed_step == "fact_check"
+    assert "fact check broke" in summary.error
     assert haushalt.status == "ready"
     assert radweg.status == "ready"
 
