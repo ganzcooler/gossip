@@ -11,8 +11,8 @@ from app.core.post_models import (
 )
 from app.services.fact_checker import (
     FactCheckError,
-    FactCheckFailedError,
     enforce_fact_check,
+    fact_check_json,
 )
 from app.services.llm_client import LLMAuthenticationError, LLMSchemaError
 from tests.support.fake_llm import FakeLLMClient
@@ -88,7 +88,10 @@ async def test_empty_issue_list_passes_without_a_repair_call():
     outcome = await _gate(draft, fake)
 
     assert outcome.draft == draft
+    assert outcome.passed is True
+    assert outcome.checked is True
     assert outcome.repaired is False
+    assert outcome.repair_attempts == 0
     assert outcome.issues == ()
     assert len(fake.calls) == 1
     call = fake.calls[0]
@@ -117,7 +120,10 @@ async def test_issues_trigger_one_repair_and_a_second_check():
     outcome = await _gate(draft, fake)
 
     assert outcome.draft == repaired
+    assert outcome.passed is True
+    assert outcome.checked is True
     assert outcome.repaired is True
+    assert outcome.repair_attempts == 1
     assert outcome.issues == ()
     assert [call.role for call in fake.calls] == [
         "summary_fact_check",
@@ -134,6 +140,72 @@ async def test_issues_trigger_one_repair_and_a_second_check():
     assert PROTOCOL_TEXT in fake.calls[2].prompt
 
 
+async def test_two_successful_repairs_then_pass_record_two_attempts():
+    draft = _draft()
+    first_repair = _draft(body="y" * 120)
+    second_repair = _draft(body="z" * 120)
+    fake = FakeLLMClient(
+        json_responses={
+            "summary_fact_check": [
+                FactCheckResult(issues=["Erster Befund"]),
+                FactCheckResult(issues=["Zweiter Befund"]),
+                FactCheckResult(issues=[]),
+            ],
+            "summary_repair": [first_repair, second_repair],
+        }
+    )
+
+    outcome = await _gate(draft, fake)
+
+    assert outcome.draft == second_repair
+    assert outcome.passed is True
+    assert outcome.checked is True
+    assert outcome.repaired is True
+    assert outcome.repair_attempts == 2
+    assert outcome.issues == ()
+    assert [call.role for call in fake.calls] == [
+        "summary_fact_check",
+        "summary_repair",
+        "summary_fact_check",
+        "summary_repair",
+        "summary_fact_check",
+    ]
+    assert "x" * 120 in fake.calls[1].prompt
+    assert "Erster Befund" in fake.calls[1].prompt
+    assert "y" * 120 in fake.calls[3].prompt
+    assert "Zweiter Befund" in fake.calls[3].prompt
+    assert "z" * 120 in fake.calls[4].prompt
+
+
+async def test_red_final_check_after_two_rounds_keeps_latest_draft_and_findings():
+    draft = _draft()
+    first_repair = _draft(body="y" * 120)
+    second_repair = _draft(body="z" * 120)
+    final_issues = [
+        "Zitat: zzz | Befund: nicht belegt | Korrektur: streichen"
+    ]
+    fake = FakeLLMClient(
+        json_responses={
+            "summary_fact_check": [
+                FactCheckResult(issues=["Erster Befund"]),
+                FactCheckResult(issues=["Zweiter Befund"]),
+                FactCheckResult(issues=final_issues),
+            ],
+            "summary_repair": [first_repair, second_repair],
+        }
+    )
+
+    outcome = await _gate(draft, fake)
+
+    assert outcome.draft == second_repair
+    assert outcome.passed is False
+    assert outcome.checked is True
+    assert outcome.repaired is True
+    assert outcome.repair_attempts == 2
+    assert outcome.issues == tuple(final_issues)
+    assert len(fake.calls) == 5
+
+
 async def test_topic_brief_and_full_protocol_reach_the_check():
     draft = _draft()
     fake = FakeLLMClient(
@@ -148,26 +220,6 @@ async def test_topic_brief_and_full_protocol_reach_the_check():
     assert TOPIC_BRIEF.focus in call.prompt
     assert TOPIC_BRIEF.relevance in call.prompt
     assert PROTOCOL_TEXT in call.prompt
-
-
-async def test_remaining_issues_after_repair_are_a_hard_failure():
-    issues = ["Die Zahl 12 ist in den Quellen nicht belegt."]
-    fake = FakeLLMClient(
-        json_responses={
-            "summary_fact_check": [
-                FactCheckResult(issues=issues),
-                FactCheckResult(issues=issues),
-            ],
-            "summary_repair": [_draft()],
-        }
-    )
-
-    with pytest.raises(FactCheckFailedError) as error:
-        await _gate(_draft(), fake)
-
-    assert error.value.step == "fact_check"
-    assert error.value.issues == issues
-    assert len(fake.calls) == 3
 
 
 async def test_repair_call_failure_reports_the_repair_step():
@@ -215,3 +267,26 @@ async def test_authentication_failures_propagate_immediately():
         await _gate(_draft(), fake)
 
     assert len(fake.calls) == 1
+
+
+def test_fact_check_json_always_emits_all_five_keys():
+    assert fact_check_json(passed=True, checked=True) == {
+        "passed": True,
+        "checked": True,
+        "issues": [],
+        "repaired": False,
+        "repair_attempts": 0,
+    }
+    assert fact_check_json(
+        passed=False,
+        checked=True,
+        issues=["Zitat: zzz | Befund: nicht belegt | Korrektur: streichen"],
+        repaired=True,
+        repair_attempts=2,
+    ) == {
+        "passed": False,
+        "checked": True,
+        "issues": ["Zitat: zzz | Befund: nicht belegt | Korrektur: streichen"],
+        "repaired": True,
+        "repair_attempts": 2,
+    }

@@ -307,8 +307,10 @@ async def test_summary_failure_does_not_block_topic_content(
         assert all(post.alt_text_json)
         assert post.fact_check_json == {
             "passed": True,
+            "checked": True,
             "issues": [],
             "repaired": False,
+            "repair_attempts": 0,
         }
 
     slides = await _slides(postgres_session, haushalt)
@@ -373,66 +375,97 @@ async def test_summary_failure_does_not_block_topic_content(
     assert detail["slides"][1]["headline"]
 
 
-async def test_one_topic_fact_check_failure_leaves_other_topics_draft(
+async def test_red_topic_after_two_repairs_stays_ready_without_blocking_others(
     postgres_session, tmp_path
 ):
     plan = _plan()
-    haushalt_draft = _topic_draft(plan.topic_briefs[0])
+    haushalt_original = _topic_draft(plan.topic_briefs[0])
+    haushalt_first = _topic_draft(
+        plan.topic_briefs[0],
+        title="Haushalt: Der erste korrigierte Beschluss im Überblick",
+        seed=(
+            "Der erste korrigierte Beschluss ist belegt und die Verwaltung "
+            "setzt die Mittel im Frühjahr um."
+        ),
+    )
+    haushalt_latest = _topic_draft(
+        plan.topic_briefs[0],
+        title="Haushalt: Der zweite korrigierte Beschluss im Überblick",
+        seed=(
+            "Der zweite korrigierte Beschluss ist belegt und die Verwaltung "
+            "setzt die Mittel im Frühjahr um."
+        ),
+    )
     radweg_draft = _topic_draft(plan.topic_briefs[1])
-    summary_draft = _summary_draft(plan)
-    issues = ["Die Zahl 12 ist in den Quellen nicht belegt."]
+    issues = [
+        "Zitat: Die Zahl 12 | Befund: nicht im Protokoll | "
+        "Korrektur: Zahl streichen"
+    ]
     fake = FakeLLMClient(
         json_responses={
             "planner": [plan],
-            "summary_writer": [summary_draft],
+            "summary_writer": [_summary_draft(plan)],
             "summary_fact_check": [FactCheckResult(issues=[])],
-            "topic_writer": [haushalt_draft, radweg_draft],
+            "topic_writer": [haushalt_original, radweg_draft],
             "topic_fact_check": [
+                FactCheckResult(issues=issues),
                 FactCheckResult(issues=issues),
                 FactCheckResult(issues=issues),
                 FactCheckResult(issues=[]),
             ],
-            "topic_repair": [haushalt_draft],
+            "topic_repair": [haushalt_first, haushalt_latest],
             "caption_writer": [
                 CaptionDraft(body="Caption Summary"),
+                CaptionDraft(body="Caption Haushalt"),
                 CaptionDraft(body="Caption Radweg"),
             ],
         }
     )
-    _script_topic_visuals(fake, [haushalt_draft, radweg_draft])
+    _script_topic_visuals(fake, [haushalt_latest, radweg_draft])
 
     protocol, result = await _run(postgres_session, tmp_path, plan, fake)
     summary, haushalt, radweg = await _posts(postgres_session, protocol)
 
     assert summary.status == "ready"
-    assert summary.content_json["draft"]["cover_title"] == plan.summary_title
     assert summary.fact_check_json["passed"] is True
     assert summary.caption.startswith(CAPTION_FIRST_LINE)
 
-    assert haushalt.status == "failed"
-    assert haushalt.failed_step == "fact_check"
-    assert issues[0] in haushalt.error
+    assert haushalt.status == "ready"
+    assert haushalt.failed_step is None
+    assert haushalt.error is None
+    assert haushalt.content_json["draft"]["title"] == haushalt_latest.title
     assert haushalt.fact_check_json == {
         "passed": False,
+        "checked": True,
         "issues": issues,
         "repaired": True,
+        "repair_attempts": 2,
     }
+    assert haushalt.caption.startswith(CAPTION_FIRST_LINE)
+    haushalt_slides = await _slides(postgres_session, haushalt)
+    assert haushalt_latest.sections[0].paragraphs[0] in " ".join(
+        slide.body for slide in haushalt_slides if slide.body
+    )
 
     assert radweg.status == "ready"
     assert radweg.content_json["draft"]["title"] == radweg_draft.title
     assert radweg.fact_check_json["passed"] is True
     assert [post.status for post in result.posts] == [
         "ready",
-        "failed",
+        "ready",
         "ready",
     ]
 
     repair_calls = fake.calls_for("topic_repair")
-    assert len(repair_calls) == 1
+    assert len(repair_calls) == 2
     assert issues[0] in repair_calls[0].prompt
     assert PROTOCOL_TEXT in repair_calls[0].prompt
     assert plan.topic_briefs[0].focus in repair_calls[0].prompt
     assert plan.topic_briefs[1].focus not in repair_calls[0].prompt
+    assert haushalt_first.sections[0].paragraphs[0] in repair_calls[1].prompt
+    assert plan.topic_briefs[0].focus in repair_calls[1].prompt
+    assert plan.topic_briefs[1].focus not in repair_calls[1].prompt
+    assert len(fake.calls_for("topic_fact_check")) == 4
 
 
 async def test_composition_failure_retries_the_writer_with_feedback(
@@ -609,6 +642,9 @@ async def test_topic_repair_call_failure_records_the_repair_step(
     assert haushalt.status == "failed"
     assert haushalt.failed_step == "repair"
     assert "repair returned bad JSON" in haushalt.error
+    assert haushalt.fact_check_json["passed"] is False
+    assert haushalt.fact_check_json["checked"] is False
+    assert haushalt.fact_check_json["repair_attempts"] == 1
     assert radweg.status == "ready"
 
 
@@ -658,8 +694,10 @@ async def test_successful_topic_repair_recomposes_the_topic(
     assert haushalt.content_markdown.startswith(f"# {repaired.title}")
     assert haushalt.fact_check_json == {
         "passed": True,
+        "checked": True,
         "issues": [],
         "repaired": True,
+        "repair_attempts": 1,
     }
     slides = await _slides(postgres_session, haushalt)
     bodies = " ".join(slide.body for slide in slides if slide.body)
