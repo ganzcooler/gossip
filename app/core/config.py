@@ -82,6 +82,21 @@ OPENROUTER_REASONING_EFFORT = os.getenv("OPENROUTER_REASONING_EFFORT", "max")
 OPENROUTER_SITE_URL = os.getenv("OPENROUTER_SITE_URL", "https://gossip.dano1.de")
 OPENROUTER_APP_NAME = os.getenv("OPENROUTER_APP_NAME", "Gossip")
 
+# --- Fact check ---
+
+
+def _positive_int(name: str, default: str) -> int:
+    value = int(os.getenv(name, default))
+    if value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+FACT_CHECK_PROTOCOL_CHAR_LIMIT = _positive_int(
+    "FACT_CHECK_PROTOCOL_CHAR_LIMIT", "200000"
+)
+
+
 # --- API Call Settings ---
 API_CALL_DELAY_SECONDS = 1
 

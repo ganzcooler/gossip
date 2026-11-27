@@ -153,6 +153,44 @@ class TestConfig:
         monkeypatch.delenv("IMAGE_ARTIFACT_BORDER_OR_BLANK_AREA_THRESHOLD")
         importlib.reload(config)
 
+    def test_fact_check_protocol_char_limit_defaults_to_200000(self, monkeypatch):
+        """The Protokoll context limit defaults to 200,000 characters."""
+        monkeypatch.delenv("FACT_CHECK_PROTOCOL_CHAR_LIMIT", raising=False)
+
+        from app.core import config
+
+        importlib.reload(config)
+
+        assert config.FACT_CHECK_PROTOCOL_CHAR_LIMIT == 200_000
+
+    def test_fact_check_protocol_char_limit_can_be_overridden(self, monkeypatch):
+        """The Protokoll context limit is configurable through the environment."""
+        monkeypatch.setenv("FACT_CHECK_PROTOCOL_CHAR_LIMIT", "12345")
+
+        from app.core import config
+
+        importlib.reload(config)
+
+        assert config.FACT_CHECK_PROTOCOL_CHAR_LIMIT == 12_345
+
+        monkeypatch.delenv("FACT_CHECK_PROTOCOL_CHAR_LIMIT")
+        importlib.reload(config)
+
+    @pytest.mark.parametrize("value", ["0", "-5"])
+    def test_fact_check_protocol_char_limit_must_be_positive(
+        self, monkeypatch, value
+    ):
+        """A non-positive Protokoll limit is rejected at configuration load time."""
+        monkeypatch.setenv("FACT_CHECK_PROTOCOL_CHAR_LIMIT", value)
+
+        from app.core import config
+
+        with pytest.raises(ValueError, match="FACT_CHECK_PROTOCOL_CHAR_LIMIT"):
+            importlib.reload(config)
+
+        monkeypatch.delenv("FACT_CHECK_PROTOCOL_CHAR_LIMIT")
+        importlib.reload(config)
+
     def test_api_call_delay_configured(self, mock_env_vars):
         """Test API call delay is configured."""
         from app.core import config
