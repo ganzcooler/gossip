@@ -10,6 +10,7 @@ import re
 from collections.abc import Iterable
 
 from app.core.post_models import SourceExcerpt
+from app.utils.text_matching import normalise_with_offsets
 
 DEFAULT_MAX_EXCERPT_CHARS = 1200
 _PARAGRAPH_SEPARATOR = re.compile(r"\n[ \t]*\n")
@@ -21,28 +22,6 @@ class MissingSourceAnchor(Exception):
     def __init__(self, anchor: str):
         self.anchor = anchor
         super().__init__(f"Quellenanker nicht im Protokoll gefunden: {anchor!r}")
-
-
-def _normalise_with_offsets(text: str) -> tuple[str, list[int]]:
-    """Collapse whitespace and remember the original offset of every character."""
-    characters: list[str] = []
-    offsets: list[int] = []
-    index = 0
-    length = len(text)
-
-    while index < length:
-        if text[index].isspace():
-            index += 1
-            continue
-        if characters:
-            characters.append(" ")
-            offsets.append(index - 1)
-        while index < length and not text[index].isspace():
-            characters.append(text[index])
-            offsets.append(index)
-            index += 1
-
-    return "".join(characters), offsets
 
 
 def _paragraph_spans(text: str) -> list[tuple[int, int]]:
@@ -129,7 +108,7 @@ def retrieve_source_excerpt(
     if not normalised_anchor:
         raise MissingSourceAnchor(anchor)
 
-    normalised_text, offsets = _normalise_with_offsets(protocol_text)
+    normalised_text, offsets = normalise_with_offsets(protocol_text)
     position = normalised_text.find(normalised_anchor)
     if position == -1:
         position = normalised_text.lower().find(normalised_anchor.lower())

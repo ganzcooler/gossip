@@ -1,6 +1,7 @@
 """End-to-end topic content path against a real PostgreSQL schema."""
 
 import io
+import logging
 from datetime import date
 
 import httpx
@@ -607,7 +608,7 @@ async def test_topic_caption_failure_records_the_caption_step(
 
 
 async def test_topic_repair_call_failure_stays_ready_with_warning(
-    postgres_session, tmp_path
+    postgres_session, tmp_path, caplog
 ):
     plan = _plan()
     fake = FakeLLMClient(
@@ -636,6 +637,7 @@ async def test_topic_repair_call_failure_stays_ready_with_warning(
         fake, [_topic_draft(brief) for brief in plan.topic_briefs]
     )
 
+    caplog.set_level(logging.WARNING, logger="app.services.post_pipeline")
     protocol, _ = await _run(postgres_session, tmp_path, plan, fake)
     summary, haushalt, radweg = await _posts(postgres_session, protocol)
 
@@ -656,6 +658,21 @@ async def test_topic_repair_call_failure_stays_ready_with_warning(
         "repaired": False,
         "repair_attempts": 1,
     }
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "app.services.post_pipeline"
+        and record.levelno == logging.WARNING
+    ]
+    assert any(
+        f"post {haushalt.id}" in message
+        and "topic/haushalt" in message
+        and "passed=False" in message
+        and "checked=True" in message
+        and "repair_attempts=1" in message
+        and "Technischer Fehler bei der Korrektur" in message
+        for message in messages
+    )
     assert haushalt.caption.startswith(f"{CAPTION_FIRST_LINE}\n")
     assert await _slides(postgres_session, haushalt)
     assert radweg.status == "ready"

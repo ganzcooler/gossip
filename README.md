@@ -13,8 +13,9 @@ correction loop with at most two Korrektur rounds, deterministic slides, a
 composed caption, Alt-Texte and rendered images with brand fallbacks. The
 Summary-Beitrag is a blue 9:16 story; each Themenbeitrag is an orange 4:5 feed
 carousel with pair-sliced artwork. Unresolved or unavailable checks leave the
-Beitrag `ready` with a warning surfaced as `review_required`; retrying a warning
-rechecks it from the cached draft. Failed Beiträge can be retried individually
+Beitrag `ready` with a warning surfaced as `review_required` in the protocol
+post list; retrying a warning rechecks it from the cached draft. Failed
+Beiträge can be retried individually
 from their failed step, and a protocol can be reprocessed from a fresh plan.
 `Protocol.processed` becomes true once the Summary-Beitrag and every planned
 Themenbeitrag are terminal (`ready` or `failed`). The legacy one-call article,
@@ -42,8 +43,8 @@ readable through the API.
    Summary cards are composed deterministically at one post-wide body size. The
    Summary-Beitrag also gets a composed caption and deterministic Alt-Texte.
 6. **Visualise the Summary** — a stateless visual-prompt call writes the cover
-   prompt from the Summary draft only. Every prompt in the pipeline is English;
-   reader-facing text roles explicitly ask for German values. The cover prompt
+   prompt from the Summary draft only. Prompt instructions are English; German
+   domain terms and reader-facing values are allowed. The cover prompt
    asks for photorealistic editorial and reportage photography with a dry,
    gently sarcastic, slightly exaggerated twist, while a fixed deterministic
    suffix is appended before every image-provider call. The shared guardrails
@@ -327,7 +328,7 @@ Configuration is read from `.env` (see `.env.example`):
 
 The fetch endpoint calls the same job as the scheduler. The retry endpoint
 returns the same full post shape as `GET /api/posts/{id}`, including
-`review_required`. The old process, run,
+`fact_check_json`. The old process, run,
 and generate-insta triggers are gone.
 
 Planned Beiträge are already persisted and readable. The planning stage stores
@@ -363,7 +364,7 @@ Failed Beiträge are not retried automatically on the next run.
 The Faktenprüfung is a corrective check, not a blocking gate. The check receives
 the draft, the relevant briefs, the Quellenanker excerpts and the full Protokoll.
 The full Protokoll is authoritative; the excerpts are focus, not the only
-evidence. Prüfbefunde use the exact form
+evidence. Prüfbefund entries use the exact form
 `Zitat: ... | Befund: ... | Korrektur: ...`: the quote is exact draft text, the
 Befund states what the Protokoll does or does not support, and the Korrektur is
 a concrete instruction. Factual, stylistic and structural findings use the same
@@ -374,7 +375,8 @@ fresh check, and the loop allows at most two Korrektur rounds. The latest
 repaired draft is persisted; if no Korrektur call succeeded, the prior draft is
 kept. Content findings never set `failed_step`: the Beitrag continues to Caption
 and visuals and becomes `ready` with a warning. Technical failures of the check
-or Korrektur are non-blocking and stored as a German warning in `issues`.
+or Korrektur are non-blocking and stored as a German warning prefix plus the
+underlying error detail in `issues`.
 Authentication errors and unexpected programming errors still stop the Beitrag.
 
 `fact_check_json` has five keys:
@@ -390,9 +392,9 @@ Authentication errors and unexpected programming errors still stop the Beitrag.
 ```
 
 `issues` is empty when the final check passed. `passed` is true only for an
-empty final Prüfbefund. `checked` is true when the final check completed; a red
-check still sets `checked=true`. `repaired` shows whether the persisted draft
-came from a successful Korrektur, and `repair_attempts` counts attempted
+empty final Prüfbefund list. `checked` is true when the final check completed;
+a red check still sets `checked=true`. `repaired` shows whether the persisted
+draft came from a successful Korrektur, and `repair_attempts` counts attempted
 Korrektur calls from 0 to 2. The API derives `review_required` from this object:
 true when `passed=false` or `checked=false`, false otherwise, including when
 `fact_check_json` is missing. `review_required` is a warning flag, not a
@@ -536,7 +538,6 @@ ordered `slides` and `assets`:
   "created_at": "2024-01-15T10:00:00",
   "updated_at": "2024-01-15T11:00:00",
   "slide_count": 2,
-  "review_required": false,
   "slides": [
     {
       "id": 10,
@@ -568,9 +569,9 @@ ordered `slides` and `assets`:
 `pending`, `ready`, `fallback`, or `failed`. `review_required` is a boolean
 derived from `fact_check_json`: true when `passed=false` or `checked=false`,
 false otherwise, including when `fact_check_json` is missing. It appears in
-both the compact protocol post list and the full post detail; a warning does
-not change the post status, so a warning Beitrag stays `ready` and is counted
-under `ready`. Persistent image artifacts and unavailable decision-model
+the compact protocol post list; the full post detail exposes `fact_check_json`
+instead. A warning does not change the post status, so a warning Beitrag stays
+`ready` and is counted under `ready`. Persistent image artifacts and unavailable decision-model
 verdicts keep the post `ready` but store the asset
 as `fallback` with an error that names the verifier model and the rejected
 defect classes. Slides are ordered by
@@ -598,18 +599,20 @@ from its stored `failed_step`. Upstream artifacts are reused:
 | `slide_composer` | Compose from the cached draft, then Faktenprüfung, Caption and visuals |
 | `fact_check` / `repair` | The Faktenprüfung correction loop from the cached draft, then Caption and visuals |
 | `caption` | Caption from the cached draft; the Faktenprüfung is skipped when the stored check passed |
-| `visual_prompts` | Visual prompts, image generation and render |
-| `image_generation` / `render` | Image generation and render with the cached prompts (image bytes are not persisted, so image calls repeat) |
+| `visual_prompts` | Visual prompts, image generation and render; a stored warning rechecks at the Faktenprüfung first |
+| `image_generation` / `render` | Image generation and render with the cached prompts (image bytes are not persisted, so image calls repeat); a stored warning rechecks at the Faktenprüfung first |
 | `organ` | Resolve the Organ again, then continue at the earliest missing cached artifact |
 | `source_retrieval` | Retrieve the cached brief's anchors again, then continue at the earliest missing cached artifact |
 | none (warning) | Faktenprüfung from the cached draft, then Caption and visuals; a passing recheck clears `review_required` |
 | unknown / none | Earliest missing cached artifact; the Faktenprüfung is never bypassed |
 
-A warning Beitrag has no `failed_step`. It is `ready` with
-`review_required=true`; retrying it starts at the Faktenprüfung, reuses the
-cached draft, then rebuilds Caption and visuals. A passing recheck overwrites
-`fact_check_json` with `passed=true`, `checked=true`, empty `issues` and
-`review_required=false`.
+A warning Beitrag is normally `ready` with no `failed_step`. Its stored check
+can also coexist with a later visual failure: a Beitrag that failed at
+`visual_prompts`, `image_generation` or `render` while `passed=false` or
+`checked=false` is `failed` at that visual step, and the next retry starts at
+the Faktenprüfung before rebuilding Caption and visuals. It reuses the cached
+draft, and a passing recheck overwrites `fact_check_json` with `passed=true`,
+`checked=true`, empty `issues` and `review_required=false`.
 
 `slide_composer` means the draft cannot be composed into Folien, while `render`
 means a composed Beitrag cannot be turned into files (missing font/logo,

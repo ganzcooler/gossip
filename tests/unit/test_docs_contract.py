@@ -45,3 +45,29 @@ def test_glossary_keeps_faktenpruefung_corrective_and_freigabe_reserved():
     freigabe = _entry(glossary, "Freigabe")
     assert "Artefaktprüfung" in freigabe
     assert "Faktenprüfung" in freigabe
+
+
+def test_glossary_defines_pruefbefund_as_list_and_single_entry():
+    glossary = _read("GLOSSARY.md")
+
+    pruefbefund = _entry(glossary, "Prüfbefund")
+    assert "list of objections" in pruefbefund
+    assert "single entry" in pruefbefund
+    assert "Zitat: ... | Befund: ... | Korrektur: ..." in pruefbefund
+    assert "empty list means the artifact passed" in pruefbefund
+
+
+def test_readme_allows_german_domain_terms_and_names_warning_detail():
+    readme = _read("README.md")
+    normalised = " ".join(readme.split())
+
+    assert "Prompt instructions are English" in normalised
+    assert (
+        "German domain terms and reader-facing values are allowed"
+        in normalised
+    )
+    assert "Every prompt in the pipeline is English" not in normalised
+    assert (
+        "German warning prefix plus the underlying error detail" in normalised
+    )
+    assert "Prüfbefund entries use the exact form" in normalised

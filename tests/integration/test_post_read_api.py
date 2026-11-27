@@ -117,7 +117,7 @@ async def test_read_posts_api_serves_persisted_post_tree(postgres_session):
 
     assert summary_response.status_code == 200
     summary_detail = summary_response.json()
-    assert summary_detail["review_required"] is True
+    assert "review_required" not in summary_detail
     assert summary_detail["fact_check_json"]["passed"] is False
 
     assert detail_response.status_code == 200
@@ -125,7 +125,7 @@ async def test_read_posts_api_serves_persisted_post_tree(postgres_session):
     assert detail["post_type"] == "topic"
     assert detail["status"] == "draft"
     assert detail["failed_step"] == "writer"
-    assert detail["review_required"] is False
+    assert "review_required" not in detail
     assert [slide["slide_index"] for slide in detail["slides"]] == [0, 1]
     assert [slide["slide_type"] for slide in detail["slides"]] == ["cover", "heading"]
     assert detail["assets"][0]["role"] == "cover"

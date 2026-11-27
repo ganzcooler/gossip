@@ -235,7 +235,6 @@ def test_get_post_returns_slides_and_assets():
         "created_at": "2024-01-15T10:00:00",
         "updated_at": "2024-01-15T11:00:00",
         "slide_count": 2,
-        "review_required": False,
         "slides": [
             {
                 "id": 10,
