@@ -3,10 +3,12 @@
 Summary and topic content paths call the same functions with distinct role
 names. A red check starts at most two Korrektur rounds, each followed by a
 fresh check. A still-red final check returns the latest repaired draft with the
-open Prüfbefunde; content findings never fail the Beitrag. The check and repair
-calls receive the draft, the relevant briefs, the Quellenanker excerpts and the
-full protocol text so the model can verify statements beyond the retrieved
-excerpts.
+open Prüfbefunde; content findings never fail the Beitrag. A technical call
+failure becomes a German warning in ``issues`` instead of raising, while
+authentication and unexpected programming errors still propagate. The check and
+repair calls receive the draft, the relevant briefs, the Quellenanker excerpts
+and the full protocol text so the model can verify statements beyond the
+retrieved excerpts.
 """
 
 from __future__ import annotations
@@ -59,6 +61,23 @@ class FactCheckError(Exception):
         super().__init__(message)
         self.step = step
         self.issues = list(issues)
+
+
+_TECHNICAL_STEP_LABELS = {
+    "fact_check": "Faktenprüfung",
+    "repair": "Korrektur",
+}
+
+
+def _technical_warning(step: str, error: FactCheckError) -> str:
+    """Build the German warning stored in ``issues`` for a technical failure."""
+    label = _TECHNICAL_STEP_LABELS[step]
+    detail = (
+        str(error.__cause__)
+        if error.__cause__ is not None
+        else str(error)
+    )
+    return f"Technischer Fehler bei der {label}: {detail}"
 
 
 async def _generate(
@@ -153,17 +172,30 @@ async def enforce_fact_check(
     The first check runs against ``draft``. A red check starts at most two
     Korrektur rounds, each followed by a fresh check. A still-red final check
     returns the latest repaired draft with the open Prüfbefunde instead of
-    raising. ``FactCheckError`` (with ``.step`` set to ``fact_check`` or
-    ``repair``) means a technical call failure could not complete.
+    raising. A technical call failure also returns an outcome with a German
+    warning in ``issues``: an unavailable first check keeps the original
+    draft, an unavailable final check keeps the latest repaired draft, and an
+    unavailable Korrektur stops the loop with the current draft. Authentication
+    errors and unexpected programming errors still propagate.
     """
-    result = await _check(
-        draft,
-        excerpts,
-        llm,
-        briefs=briefs,
-        protocol_text=protocol_text,
-        role=fact_check_role,
-    )
+    try:
+        result = await _check(
+            draft,
+            excerpts,
+            llm,
+            briefs=briefs,
+            protocol_text=protocol_text,
+            role=fact_check_role,
+        )
+    except FactCheckError as exc:
+        return FactCheckOutcome(
+            draft=draft,
+            passed=False,
+            checked=False,
+            repaired=False,
+            repair_attempts=0,
+            issues=(_technical_warning(exc.step, exc),),
+        )
     if result.passed:
         return FactCheckOutcome(
             draft=draft,
@@ -173,26 +205,51 @@ async def enforce_fact_check(
 
     current = draft
     repair_attempts = 0
+    repaired = False
     while repair_attempts < 2:
-        current = await _repair(
-            current,
-            result.issues,
-            excerpts,
-            llm,
-            briefs=briefs,
-            protocol_text=protocol_text,
-            role=repair_role,
-            draft_schema=draft_schema,
-        )
         repair_attempts += 1
-        result = await _check(
-            current,
-            excerpts,
-            llm,
-            briefs=briefs,
-            protocol_text=protocol_text,
-            role=fact_check_role,
-        )
+        try:
+            current = await _repair(
+                current,
+                result.issues,
+                excerpts,
+                llm,
+                briefs=briefs,
+                protocol_text=protocol_text,
+                role=repair_role,
+                draft_schema=draft_schema,
+            )
+        except FactCheckError as exc:
+            return FactCheckOutcome(
+                draft=current,
+                passed=False,
+                checked=True,
+                repaired=repaired,
+                repair_attempts=repair_attempts,
+                issues=(
+                    *result.issues,
+                    _technical_warning(exc.step, exc),
+                ),
+            )
+        repaired = True
+        try:
+            result = await _check(
+                current,
+                excerpts,
+                llm,
+                briefs=briefs,
+                protocol_text=protocol_text,
+                role=fact_check_role,
+            )
+        except FactCheckError as exc:
+            return FactCheckOutcome(
+                draft=current,
+                passed=False,
+                checked=False,
+                repaired=True,
+                repair_attempts=repair_attempts,
+                issues=(_technical_warning(exc.step, exc),),
+            )
         if result.passed:
             return FactCheckOutcome(
                 draft=current,

@@ -44,7 +44,6 @@ from app.services.caption_writer import (
 )
 from app.services.editorial_planner import plan_protocol
 from app.services.fact_checker import (
-    FactCheckError,
     fact_check_json,
     enforce_fact_check,
 )
@@ -963,7 +962,7 @@ class PostPipeline:
         """Run the Summary content stages from ``start`` with cached inputs.
 
         ``start`` is one of ``writer``, ``slide_composer``, ``fact_check`` or
-        ``caption``. The fact-check gate is only skipped for a caption retry
+        ``caption``. The fact-check loop is only skipped for a caption retry
         when the stored fact-check result already passed.
         """
         inputs = await self._summary_briefs_and_excerpts(
@@ -1036,15 +1035,6 @@ class PostPipeline:
                     fact_check_role="summary_fact_check",
                     repair_role="summary_repair",
                 )
-            except FactCheckError as exc:
-                post.fact_check_json = fact_check_json(
-                    passed=False,
-                    checked=False,
-                    issues=exc.issues or [str(exc)],
-                    repair_attempts=1 if exc.step == "repair" else 0,
-                )
-                await self._fail_post(db, post, exc.step, exc)
-                return None
             except LLMAuthenticationError:
                 raise
             except Exception as exc:
@@ -1446,15 +1436,6 @@ class PostPipeline:
                     fact_check_role="topic_fact_check",
                     repair_role="topic_repair",
                 )
-            except FactCheckError as exc:
-                post.fact_check_json = fact_check_json(
-                    passed=False,
-                    checked=False,
-                    issues=exc.issues or [str(exc)],
-                    repair_attempts=1 if exc.step == "repair" else 0,
-                )
-                await self._fail_post(db, post, exc.step, exc)
-                return None
             except LLMAuthenticationError:
                 raise
             except Exception as exc:

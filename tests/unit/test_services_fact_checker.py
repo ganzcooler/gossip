@@ -10,11 +10,14 @@ from app.core.post_models import (
     TopicBrief,
 )
 from app.services.fact_checker import (
-    FactCheckError,
     enforce_fact_check,
     fact_check_json,
 )
-from app.services.llm_client import LLMAuthenticationError, LLMSchemaError
+from app.services.llm_client import (
+    LLMAuthenticationError,
+    LLMSchemaError,
+    LLMTransportError,
+)
 from tests.support.fake_llm import FakeLLMClient
 
 PROTOCOL_TEXT = (
@@ -222,41 +225,133 @@ async def test_topic_brief_and_full_protocol_reach_the_check():
     assert PROTOCOL_TEXT in call.prompt
 
 
-async def test_repair_call_failure_reports_the_repair_step():
+@pytest.mark.parametrize(
+    "error",
+    [
+        LLMSchemaError("first check returned bad JSON"),
+        LLMTransportError("first check transport failed"),
+    ],
+    ids=["schema", "transport"],
+)
+async def test_first_check_technical_failure_is_non_blocking(error):
+    draft = _draft()
+    fake = FakeLLMClient(
+        json_responses={"summary_fact_check": [error]}
+    )
+
+    outcome = await _gate(draft, fake)
+
+    assert outcome.draft == draft
+    assert outcome.passed is False
+    assert outcome.checked is False
+    assert outcome.repaired is False
+    assert outcome.repair_attempts == 0
+    assert len(outcome.issues) == 1
+    assert outcome.issues[0].startswith(
+        "Technischer Fehler bei der Faktenprüfung:"
+    )
+    assert str(error) in outcome.issues[0]
+    assert [call.role for call in fake.calls] == ["summary_fact_check"]
+
+
+async def test_repair_technical_failure_keeps_the_red_findings_and_stops_the_loop():
+    draft = _draft()
     fake = FakeLLMClient(
         json_responses={
             "summary_fact_check": [FactCheckResult(issues=["Ein Problem"])],
-            "summary_repair": [LLMSchemaError("repair returned bad JSON")],
+            "summary_repair": [
+                LLMSchemaError("repair returned bad JSON")
+            ],
         }
     )
 
-    with pytest.raises(FactCheckError) as error:
-        await _gate(_draft(), fake)
+    outcome = await _gate(draft, fake)
 
-    assert error.value.step == "repair"
-    assert "repair returned bad JSON" in str(error.value)
-    assert len(fake.calls) == 2
+    assert outcome.draft == draft
+    assert outcome.passed is False
+    assert outcome.checked is True
+    assert outcome.repaired is False
+    assert outcome.repair_attempts == 1
+    assert outcome.issues[0] == "Ein Problem"
+    assert outcome.issues[1].startswith(
+        "Technischer Fehler bei der Korrektur:"
+    )
+    assert "repair returned bad JSON" in outcome.issues[1]
+    assert [call.role for call in fake.calls] == [
+        "summary_fact_check",
+        "summary_repair",
+    ]
 
 
-async def test_second_check_failure_reports_the_fact_check_step():
+async def test_final_check_technical_failure_keeps_the_repaired_draft():
+    draft = _draft()
+    repaired = _draft(body="z" * 120)
     fake = FakeLLMClient(
         json_responses={
             "summary_fact_check": [
                 FactCheckResult(issues=["Ein Problem"]),
-                LLMSchemaError("second check failed"),
+                LLMTransportError("final check failed"),
             ],
-            "summary_repair": [_draft()],
+            "summary_repair": [repaired],
         }
     )
 
-    with pytest.raises(FactCheckError) as error:
-        await _gate(_draft(), fake)
+    outcome = await _gate(draft, fake)
 
-    assert error.value.step == "fact_check"
-    assert "second check failed" in str(error.value)
+    assert outcome.draft == repaired
+    assert outcome.passed is False
+    assert outcome.checked is False
+    assert outcome.repaired is True
+    assert outcome.repair_attempts == 1
+    assert len(outcome.issues) == 1
+    assert outcome.issues[0].startswith(
+        "Technischer Fehler bei der Faktenprüfung:"
+    )
+    assert "final check failed" in outcome.issues[0]
+    assert [call.role for call in fake.calls] == [
+        "summary_fact_check",
+        "summary_repair",
+        "summary_fact_check",
+    ]
 
 
-async def test_authentication_failures_propagate_immediately():
+async def test_second_repair_technical_failure_keeps_the_first_repaired_draft():
+    draft = _draft()
+    first_repair = _draft(body="y" * 120)
+    fake = FakeLLMClient(
+        json_responses={
+            "summary_fact_check": [
+                FactCheckResult(issues=["Erster Befund"]),
+                FactCheckResult(issues=["Zweiter Befund"]),
+            ],
+            "summary_repair": [
+                first_repair,
+                LLMSchemaError("second repair failed"),
+            ],
+        }
+    )
+
+    outcome = await _gate(draft, fake)
+
+    assert outcome.draft == first_repair
+    assert outcome.passed is False
+    assert outcome.checked is True
+    assert outcome.repaired is True
+    assert outcome.repair_attempts == 2
+    assert outcome.issues[0] == "Zweiter Befund"
+    assert outcome.issues[1].startswith(
+        "Technischer Fehler bei der Korrektur:"
+    )
+    assert "second repair failed" in outcome.issues[1]
+    assert [call.role for call in fake.calls] == [
+        "summary_fact_check",
+        "summary_repair",
+        "summary_fact_check",
+        "summary_repair",
+    ]
+
+
+async def test_authentication_failures_at_the_first_check_propagate_immediately():
     fake = FakeLLMClient(
         json_responses={
             "summary_fact_check": [LLMAuthenticationError("Insufficient credits")]
@@ -267,6 +362,64 @@ async def test_authentication_failures_propagate_immediately():
         await _gate(_draft(), fake)
 
     assert len(fake.calls) == 1
+
+
+async def test_authentication_failures_at_the_repair_propagate_immediately():
+    fake = FakeLLMClient(
+        json_responses={
+            "summary_fact_check": [FactCheckResult(issues=["Ein Problem"])],
+            "summary_repair": [
+                LLMAuthenticationError("Insufficient credits")
+            ],
+        }
+    )
+
+    with pytest.raises(LLMAuthenticationError, match="Insufficient credits"):
+        await _gate(_draft(), fake)
+
+    assert len(fake.calls) == 2
+
+
+async def test_authentication_failures_at_a_later_check_propagate_immediately():
+    fake = FakeLLMClient(
+        json_responses={
+            "summary_fact_check": [
+                FactCheckResult(issues=["Ein Problem"]),
+                LLMAuthenticationError("Insufficient credits"),
+            ],
+            "summary_repair": [_draft()],
+        }
+    )
+
+    with pytest.raises(LLMAuthenticationError, match="Insufficient credits"):
+        await _gate(_draft(), fake)
+
+    assert len(fake.calls) == 3
+
+
+async def test_unexpected_error_at_the_first_check_propagates():
+    fake = FakeLLMClient(
+        json_responses={"summary_fact_check": [RuntimeError("boom")]}
+    )
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await _gate(_draft(), fake)
+
+    assert len(fake.calls) == 1
+
+
+async def test_unexpected_error_at_the_repair_propagates():
+    fake = FakeLLMClient(
+        json_responses={
+            "summary_fact_check": [FactCheckResult(issues=["Ein Problem"])],
+            "summary_repair": [RuntimeError("boom")],
+        }
+    )
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await _gate(_draft(), fake)
+
+    assert len(fake.calls) == 2
 
 
 def test_fact_check_json_always_emits_all_five_keys():
