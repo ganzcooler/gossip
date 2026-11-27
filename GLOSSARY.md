@@ -76,6 +76,14 @@ _Avoid_: Fact Check, QA
 The decision-model gate that inspects each final generated image for unintended borders or blank areas, panels or seams, added watermarks or overlays, rotation, and recognizable minors. It runs on the exact asset that will be published; a flagged image is regenerated once, then replaced by the brand fallback. Scene text, logos, coats of arms, adults and deliberate satirical exaggeration are allowed.
 _Avoid_: Bildprüfung, Vision-Check
 
+**Prüfbefund**:
+The list of objections a check returns for one artifact; an empty Prüfbefund means the artifact passed.
+_Avoid_: Fehlerliste, Issue-Liste
+
+**Freigabe**:
+The human decision to use a flagged artifact despite its Prüfbefund, so the Beitrag can be rendered with it.
+_Avoid_: Approval, Go, Okay
+
 **Caption**:
 The Instagram caption of a Beitrag. It carries source, date, and the first-line label `Bild: KI-generiert.`
 _Avoid_: Beschreibung, Text
