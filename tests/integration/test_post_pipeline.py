@@ -725,8 +725,9 @@ async def test_assets_record_the_injected_clients_image_model(
 
 
 async def test_unknown_organ_fails_every_planned_post_but_keeps_the_plan(
-    postgres_session, tmp_path
+    postgres_session, tmp_path, caplog
 ):
+    caplog.set_level(logging.INFO, logger="app.services.post_pipeline")
     protocol, result, _ = await _run(
         postgres_session, tmp_path, plan=_plan(), title="Jugendausschuss"
     )
@@ -740,6 +741,22 @@ async def test_unknown_organ_fails_every_planned_post_but_keeps_the_plan(
     assert [post.failed_step for post in posts] == ["organ", "organ", "organ"]
     assert all("Unknown organ" in post.error for post in posts)
     assert [post.status for post in result.posts] == ["failed", "failed", "failed"]
+
+    failed_events = _event_messages(caplog, "post_failed")
+    assert len(failed_events) == 3
+    for post in posts:
+        assert any(
+            f"post_id={post.id}" in event
+            and f"post_type={post.post_type}" in event
+            and f"slug={post.slug}" in event
+            and "failed_step=organ" in event
+            and "Unknown organ" in event
+            for event in failed_events
+        )
+    assert _event_messages(caplog, "protocol_processed") == [
+        f"event=protocol_processed protocol_id={protocol.id} "
+        "plan_status=ready ready=0 failed=3 draft=0 processed=True"
+    ]
 
 
 async def test_missing_summary_anchor_fails_only_the_summary(
@@ -826,6 +843,60 @@ async def test_planner_schema_failure_marks_the_plan_failed_without_posts(
     assert result.plan_status == "failed"
     assert result.posts == []
     assert protocol.processed is False
+
+
+async def test_planner_failure_counts_posts_from_an_invalid_previous_plan(
+    postgres_session, tmp_path, caplog
+):
+    protocol = await _add_protocol(postgres_session)
+    postgres_session.add(
+        EditorialPlanRow(
+            protocol_id=protocol.id,
+            status="ready",
+            plan_json={"invalid": True},
+        )
+    )
+    postgres_session.add_all(
+        [
+            Post(
+                protocol_id=protocol.id,
+                post_type="summary",
+                slug="summary",
+                post_index=0,
+                title="Alter Summary-Titel",
+                status="ready",
+            ),
+            Post(
+                protocol_id=protocol.id,
+                post_type="topic",
+                slug="haushalt",
+                post_index=1,
+                title="Alter Themen-Titel",
+                status="failed",
+                failed_step="writer",
+                error="alter Fehler",
+            ),
+        ]
+    )
+    await postgres_session.commit()
+
+    fake = FakeLLMClient(
+        json_responses={"planner": [LLMSchemaError("planner broke")]}
+    )
+    caplog.set_level(logging.INFO, logger="app.services.post_pipeline")
+
+    result = await PostPipeline(fake, output_dir=tmp_path).run(
+        protocol, postgres_session
+    )
+
+    assert result.plan_status == "failed"
+    assert [post.status for post in result.posts] == ["ready", "failed"]
+    assert _event_messages(caplog, "post_ready") == []
+    assert _event_messages(caplog, "post_failed") == []
+    assert _event_messages(caplog, "protocol_processed") == [
+        f"event=protocol_processed protocol_id={protocol.id} "
+        "plan_status=failed ready=1 failed=1 draft=0 processed=False"
+    ]
 
 
 async def test_planner_auth_failure_propagates_immediately(postgres_session, tmp_path):

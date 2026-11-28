@@ -98,11 +98,11 @@ logger = logging.getLogger(__name__)
 GENERATOR_VERSION = "post-pipeline-v1"
 
 
-def _log_post_ready(protocol: Protocol, post: Post) -> None:
+def _log_post_ready(post: Post) -> None:
     """Emit one structured INFO event for a Beitrag that just became ready."""
     logger.info(
         "event=post_ready protocol_id=%s post_id=%s post_type=%s slug=%s title=%r",
-        protocol.id,
+        post.protocol_id,
         post.id,
         post.post_type,
         post.slug,
@@ -215,7 +215,8 @@ class PostPipeline:
 
         plan = await self._plan_protocol(protocol, db, plan_row)
         if plan is None:
-            return await self._commit_and_result(protocol, db, "failed", [])
+            posts = await self._load_posts(db, protocol.id)
+            return await self._commit_and_result(protocol, db, "failed", posts)
 
         # _plan_protocol already added/filled the row; flush plan + posts
         # together so the API never sees a plan without its planned posts.
@@ -406,7 +407,11 @@ class PostPipeline:
         post: Post,
     ) -> bool:
         if post.post_type == "summary":
-            self._retrieve_summary_excerpts(protocol, plan, post)
+            try:
+                self._retrieve_summary_excerpts(protocol, plan, post)
+            except MissingSourceAnchor as exc:
+                await self._fail_post(db, post, "source_retrieval", exc)
+                return False
         else:
             brief = self._brief_for_post(plan, post)
             if brief is None:
@@ -419,10 +424,11 @@ class PostPipeline:
                     ),
                 )
                 return False
-            self._retrieve_topic_excerpts(protocol, brief, post)
-        if post.status == "failed":
-            await db.commit()
-            return False
+            try:
+                self._retrieve_topic_excerpts(protocol, brief, post)
+            except MissingSourceAnchor as exc:
+                await self._fail_post(db, post, "source_retrieval", exc)
+                return False
         return True
 
     async def _earliest_missing_stage(
@@ -746,7 +752,12 @@ class PostPipeline:
                 post.status = "failed"
                 post.failed_step = "organ"
                 post.error = str(exc)
-            return await self._commit_and_result(protocol, db, "ready", posts)
+            result = await self._commit_and_result(
+                protocol, db, "ready", posts
+            )
+            for post in posts:
+                _log_post_failed(post)
+            return result
 
         summary_post = next(
             (post for post in posts if post.post_type == "summary"), None
@@ -756,7 +767,12 @@ class PostPipeline:
             and not self._is_terminal(summary_post)
             and not self._excerpts_cached(summary_post)
         ):
-            self._retrieve_summary_excerpts(protocol, plan, summary_post)
+            try:
+                self._retrieve_summary_excerpts(protocol, plan, summary_post)
+            except MissingSourceAnchor as exc:
+                await self._fail_post(
+                    db, summary_post, "source_retrieval", exc
+                )
 
         topic_by_slug = {
             post.slug: post for post in posts if post.post_type == "topic"
@@ -769,7 +785,10 @@ class PostPipeline:
                 or self._excerpts_cached(post)
             ):
                 continue
-            self._retrieve_topic_excerpts(protocol, brief, post)
+            try:
+                self._retrieve_topic_excerpts(protocol, brief, post)
+            except MissingSourceAnchor as exc:
+                await self._fail_post(db, post, "source_retrieval", exc)
 
         # The summary branch is independent: a failure there must not touch
         # topic drafts, and the topics remain planned for their own branch.
@@ -929,8 +948,10 @@ class PostPipeline:
             return None
 
         if not excerpts:
-            self._retrieve_summary_excerpts(protocol, plan, post)
-            if post.status == "failed":
+            try:
+                self._retrieve_summary_excerpts(protocol, plan, post)
+            except MissingSourceAnchor as exc:
+                await self._fail_post(db, post, "source_retrieval", exc)
                 return None
             content = post.content_json or {}
             raw_briefs = content.get("briefs")
@@ -1258,9 +1279,7 @@ class PostPipeline:
         post.failed_step = None
         post.error = None
         post.alt_text_json = list(composition.alt_texts)
-        await self.recompute_processed(protocol, db)
-        await db.commit()
-        _log_post_ready(protocol, post)
+        await self._commit_post_outcome(db, post)
 
     async def _load_post_asset(
         self, db: AsyncSession, post_id: int, role: str
@@ -1329,7 +1348,9 @@ class PostPipeline:
         else:
             await db.flush()
         await db.commit()
-        if post.status == "failed":
+        if post.status == "ready":
+            _log_post_ready(post)
+        elif post.status == "failed":
             _log_post_failed(post)
 
     async def _process_topic_branch(
@@ -1399,8 +1420,10 @@ class PostPipeline:
             return None
 
         if not excerpts:
-            self._retrieve_topic_excerpts(protocol, brief, post)
-            if post.status == "failed":
+            try:
+                self._retrieve_topic_excerpts(protocol, brief, post)
+            except MissingSourceAnchor as exc:
+                await self._fail_post(db, post, "source_retrieval", exc)
                 return None
             content = post.content_json or {}
             excerpts = [
@@ -1788,9 +1811,7 @@ class PostPipeline:
         post.failed_step = None
         post.error = None
         post.alt_text_json = list(composition.alt_texts)
-        await self.recompute_processed(protocol, db)
-        await db.commit()
-        _log_post_ready(protocol, post)
+        await self._commit_post_outcome(db, post)
 
     async def _prepare_topic_assets(
         self,
@@ -1841,14 +1862,7 @@ class PostPipeline:
             for brief in plan.summary_briefs
             for anchor in brief.source_anchors
         ]
-        try:
-            excerpts = retrieve_source_excerpts(protocol.pdf_text, anchors)
-        except MissingSourceAnchor as exc:
-            post.status = "failed"
-            post.failed_step = "source_retrieval"
-            post.error = str(exc)
-            _log_post_failed(post)
-            return
+        excerpts = retrieve_source_excerpts(protocol.pdf_text, anchors)
 
         post.content_json = {
             "briefs": [brief.model_dump(mode="json") for brief in plan.summary_briefs],
@@ -1859,16 +1873,9 @@ class PostPipeline:
     def _retrieve_topic_excerpts(
         protocol: Protocol, brief: TopicBrief, post: Post
     ) -> None:
-        try:
-            excerpts = retrieve_source_excerpts(
-                protocol.pdf_text, brief.source_anchors
-            )
-        except MissingSourceAnchor as exc:
-            post.status = "failed"
-            post.failed_step = "source_retrieval"
-            post.error = str(exc)
-            _log_post_failed(post)
-            return
+        excerpts = retrieve_source_excerpts(
+            protocol.pdf_text, brief.source_anchors
+        )
 
         post.content_json = {
             "brief": brief.model_dump(mode="json"),

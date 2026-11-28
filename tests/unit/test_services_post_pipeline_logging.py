@@ -54,7 +54,7 @@ def _messages(caplog, event: str) -> list[str]:
 
 def test_post_ready_event_contains_alert_fields(caplog):
     with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
-        _log_post_ready(_protocol(), _post())
+        _log_post_ready(_post())
 
     assert _messages(caplog, "post_ready") == [
         "event=post_ready protocol_id=7 post_id=11 post_type=summary "
@@ -94,7 +94,7 @@ def test_protocol_processed_event_counts_all_terminal_statuses(caplog):
     ]
 
 
-async def test_commit_post_outcome_logs_only_a_failed_post(caplog):
+async def test_commit_post_outcome_logs_ready_and_failed_posts(caplog):
     pipeline = PostPipeline(MagicMock(), output_dir="/tmp/unused")
     pipeline._load_protocol = AsyncMock(return_value=_protocol())
     pipeline.recompute_processed = AsyncMock(return_value=True)
@@ -116,10 +116,11 @@ async def test_commit_post_outcome_logs_only_a_failed_post(caplog):
         await pipeline._commit_post_outcome(session, failed)
 
     assert session.commit.await_count == 2
-    ready_messages = _messages(caplog, "post_ready")
-    failed_messages = _messages(caplog, "post_failed")
-    assert ready_messages == []
-    assert failed_messages == [
+    assert _messages(caplog, "post_ready") == [
+        "event=post_ready protocol_id=7 post_id=11 post_type=summary "
+        "slug=summary title='Was der Rat in Rosdorf entschieden hat'"
+    ]
+    assert _messages(caplog, "post_failed") == [
         "event=post_failed protocol_id=7 post_id=12 post_type=topic "
         "slug=haushalt failed_step=writer error='writer returned bad JSON'"
     ]
