@@ -98,6 +98,52 @@ logger = logging.getLogger(__name__)
 GENERATOR_VERSION = "post-pipeline-v1"
 
 
+def _log_post_ready(protocol: Protocol, post: Post) -> None:
+    """Emit one structured INFO event for a Beitrag that just became ready."""
+    logger.info(
+        "event=post_ready protocol_id=%s post_id=%s post_type=%s slug=%s title=%r",
+        protocol.id,
+        post.id,
+        post.post_type,
+        post.slug,
+        post.title,
+    )
+
+
+def _log_post_failed(post: Post) -> None:
+    """Emit one structured ERROR event for a Beitrag that just failed."""
+    logger.error(
+        "event=post_failed protocol_id=%s post_id=%s post_type=%s slug=%s "
+        "failed_step=%s error=%r",
+        post.protocol_id,
+        post.id,
+        post.post_type,
+        post.slug,
+        post.failed_step,
+        post.error,
+    )
+
+
+def _log_protocol_processed(
+    protocol: Protocol, plan_status: str, posts: Sequence[Post]
+) -> None:
+    """Emit one structured INFO summary for a finished pipeline run."""
+    counts = {"draft": 0, "ready": 0, "failed": 0}
+    for post in posts:
+        if post.status in counts:
+            counts[post.status] += 1
+    logger.info(
+        "event=protocol_processed protocol_id=%s plan_status=%s ready=%s "
+        "failed=%s draft=%s processed=%s",
+        protocol.id,
+        plan_status,
+        counts["ready"],
+        counts["failed"],
+        counts["draft"],
+        protocol.processed,
+    )
+
+
 def _log_fact_check_outcome(post: Post, outcome: FactCheckOutcome) -> None:
     """Log every unresolved or unavailable check with the post context."""
     if outcome.passed and outcome.checked:
@@ -169,9 +215,7 @@ class PostPipeline:
 
         plan = await self._plan_protocol(protocol, db, plan_row)
         if plan is None:
-            await self.recompute_processed(protocol, db)
-            await db.commit()
-            return self._result(protocol, "failed", [])
+            return await self._commit_and_result(protocol, db, "failed", [])
 
         # _plan_protocol already added/filled the row; flush plan + posts
         # together so the API never sees a plan without its planned posts.
@@ -242,9 +286,11 @@ class PostPipeline:
             post.status = "failed"
             post.failed_step = post.failed_step or "render"
             post.error = post.error or "Retry ended without a terminal outcome"
+            await self._commit_post_outcome(db, post)
+        else:
+            await self.recompute_processed(protocol, db)
+            await db.commit()
 
-        await self.recompute_processed(protocol, db)
-        await db.commit()
         return self._result(protocol, "ready", [post]).posts[0]
 
     async def reprocess_protocol(
@@ -1214,6 +1260,7 @@ class PostPipeline:
         post.alt_text_json = list(composition.alt_texts)
         await self.recompute_processed(protocol, db)
         await db.commit()
+        _log_post_ready(protocol, post)
 
     async def _load_post_asset(
         self, db: AsyncSession, post_id: int, role: str
@@ -1282,6 +1329,8 @@ class PostPipeline:
         else:
             await db.flush()
         await db.commit()
+        if post.status == "failed":
+            _log_post_failed(post)
 
     async def _process_topic_branch(
         self,
@@ -1741,6 +1790,7 @@ class PostPipeline:
         post.alt_text_json = list(composition.alt_texts)
         await self.recompute_processed(protocol, db)
         await db.commit()
+        _log_post_ready(protocol, post)
 
     async def _prepare_topic_assets(
         self,
@@ -1797,6 +1847,7 @@ class PostPipeline:
             post.status = "failed"
             post.failed_step = "source_retrieval"
             post.error = str(exc)
+            _log_post_failed(post)
             return
 
         post.content_json = {
@@ -1816,6 +1867,7 @@ class PostPipeline:
             post.status = "failed"
             post.failed_step = "source_retrieval"
             post.error = str(exc)
+            _log_post_failed(post)
             return
 
         post.content_json = {
@@ -1833,6 +1885,7 @@ class PostPipeline:
         await self.recompute_processed(protocol, db)
         result = self._result(protocol, plan_status, posts)
         await db.commit()
+        _log_protocol_processed(protocol, plan_status, posts)
         return result
 
     # ------------------------------------------------------------------

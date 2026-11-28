@@ -1,6 +1,7 @@
 """Per-post retry state machine against a real PostgreSQL schema."""
 
 import io
+import logging
 from datetime import date
 
 import pytest
@@ -970,7 +971,7 @@ async def test_force_retry_updates_the_title_from_the_new_draft(
 
 
 async def test_second_failure_keeps_failed_with_the_new_step(
-    postgres_session, tmp_path
+    postgres_session, tmp_path, caplog
 ):
     plan = _plan()
     fake = FakeLLMClient(
@@ -1000,6 +1001,8 @@ async def test_second_failure_keeps_failed_with_the_new_step(
     summary, _ = await _posts(postgres_session, protocol)
     assert summary.failed_step == "writer"
 
+    caplog.clear()
+    caplog.set_level(logging.INFO, logger="app.services.post_pipeline")
     fake.script_json("summary_writer", _summary_draft(plan))
     fake.script_json("summary_fact_check", FactCheckResult(issues=[]))
     fake.script_json("caption_writer", LLMSchemaError("caption broke"))
@@ -1013,6 +1016,16 @@ async def test_second_failure_keeps_failed_with_the_new_step(
     assert summary.content_json["draft"]["cover_title"] == plan.summary_title
     assert summary.fact_check_json["passed"] is True
     assert protocol.processed is True
+
+    failed_events = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "app.services.post_pipeline"
+        and record.getMessage().startswith("event=post_failed ")
+    ]
+    assert len(failed_events) == 1
+    assert f"post_id={summary.id}" in failed_events[0]
+    assert "failed_step=caption" in failed_events[0]
 
 
 async def test_force_retry_clears_only_that_post_and_reuses_plan_and_excerpts(

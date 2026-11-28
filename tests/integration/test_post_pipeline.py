@@ -308,6 +308,102 @@ async def _assets(session, post: Post) -> list[PostAsset]:
     return list(result.scalars().all())
 
 
+def _event_messages(caplog, event: str) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "app.services.post_pipeline"
+        and record.getMessage().startswith(f"event={event} ")
+    ]
+
+
+async def test_pipeline_logs_ready_posts_and_protocol_summary(
+    postgres_session, tmp_path, caplog
+):
+    plan = _plan()
+    caplog.set_level(logging.INFO, logger="app.services.post_pipeline")
+
+    protocol, _, _ = await _run(postgres_session, tmp_path, plan=plan)
+
+    posts = await _posts(postgres_session, protocol)
+    ready_events = _event_messages(caplog, "post_ready")
+    assert len(ready_events) == len(posts) == 3
+    for post in posts:
+        assert any(
+            f"protocol_id={protocol.id}" in event
+            and f"post_id={post.id}" in event
+            and f"post_type={post.post_type}" in event
+            and f"slug={post.slug}" in event
+            for event in ready_events
+        )
+
+    assert _event_messages(caplog, "protocol_processed") == [
+        f"event=protocol_processed protocol_id={protocol.id} "
+        "plan_status=ready ready=3 failed=0 draft=0 processed=True"
+    ]
+
+
+async def test_pipeline_logs_failed_post_and_protocol_summary(
+    postgres_session, tmp_path, caplog
+):
+    plan = _plan()
+    fake = FakeLLMClient(
+        json_responses={
+            "planner": [plan],
+            "summary_writer": [
+                LLMSchemaError("first writer failure"),
+                LLMSchemaError("second writer failure"),
+            ],
+        }
+    )
+    _script_topics_success(fake, plan=plan)
+    protocol = await _add_protocol(postgres_session)
+    caplog.set_level(logging.INFO, logger="app.services.post_pipeline")
+
+    await PostPipeline(fake, output_dir=tmp_path).run(
+        protocol, postgres_session
+    )
+
+    summary, _, _ = await _posts(postgres_session, protocol)
+    assert summary.status == "failed"
+    assert summary.failed_step == "writer"
+
+    failed_events = _event_messages(caplog, "post_failed")
+    assert len(failed_events) == 1
+    assert failed_events[0].startswith(
+        f"event=post_failed protocol_id={protocol.id} post_id={summary.id} "
+        "post_type=summary slug=summary failed_step=writer error="
+    )
+    assert "second writer failure" in failed_events[0]
+    assert len(_event_messages(caplog, "post_ready")) == 2
+    assert _event_messages(caplog, "protocol_processed") == [
+        f"event=protocol_processed protocol_id={protocol.id} "
+        "plan_status=ready ready=2 failed=1 draft=0 processed=True"
+    ]
+
+
+async def test_planner_failure_logs_protocol_summary_without_posts(
+    postgres_session, tmp_path, caplog
+):
+    fake = FakeLLMClient(
+        json_responses={"planner": [LLMSchemaError("planner returned bad JSON")]}
+    )
+    protocol = await _add_protocol(postgres_session)
+    caplog.set_level(logging.INFO, logger="app.services.post_pipeline")
+
+    result = await PostPipeline(fake, output_dir=tmp_path).run(
+        protocol, postgres_session
+    )
+
+    assert result.plan_status == "failed"
+    assert _event_messages(caplog, "post_ready") == []
+    assert _event_messages(caplog, "post_failed") == []
+    assert _event_messages(caplog, "protocol_processed") == [
+        f"event=protocol_processed protocol_id={protocol.id} "
+        "plan_status=failed ready=0 failed=0 draft=0 processed=False"
+    ]
+
+
 async def test_pipeline_persists_summary_content_slides_caption_and_alt_texts(
     postgres_session, tmp_path
 ):
@@ -647,9 +743,10 @@ async def test_unknown_organ_fails_every_planned_post_but_keeps_the_plan(
 
 
 async def test_missing_summary_anchor_fails_only_the_summary(
-    postgres_session, tmp_path
+    postgres_session, tmp_path, caplog
 ):
     plan = _plan(summary_anchors=["Dieser Satz steht nicht im Protokoll"])
+    caplog.set_level(logging.INFO, logger="app.services.post_pipeline")
     protocol, result, _ = await _run(postgres_session, tmp_path, plan=plan)
 
     summary, haushalt, radweg = await _posts(postgres_session, protocol)
@@ -664,6 +761,18 @@ async def test_missing_summary_anchor_fails_only_the_summary(
     assert radweg.status == "ready"
     assert radweg.content_json["draft"]["sections"]
     assert [post.status for post in result.posts] == ["failed", "ready", "ready"]
+
+    failed_events = _event_messages(caplog, "post_failed")
+    assert len(failed_events) == 1
+    assert failed_events[0].startswith(
+        f"event=post_failed protocol_id={protocol.id} post_id={summary.id} "
+        "post_type=summary slug=summary failed_step=source_retrieval error="
+    )
+    assert "Quellenanker" in failed_events[0]
+    assert _event_messages(caplog, "protocol_processed") == [
+        f"event=protocol_processed protocol_id={protocol.id} "
+        "plan_status=ready ready=2 failed=1 draft=0 processed=True"
+    ]
 
 
 async def test_missing_topic_anchor_fails_only_that_topic(postgres_session, tmp_path):

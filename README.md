@@ -751,6 +751,13 @@ been removed. Manual tests are excluded from the default run and from hooks.
   the same root handlers: stdout and the monthly file receive identical
   records. With `LOG_LEVEL=INFO`, every warning/error and every Jev decision
   result is logged to both sinks.
+- The pipeline emits structured events for external log alerting:
+  `event=post_ready` (one per finished Beitrag), `event=post_failed` (one per
+  failed Beitrag with `failed_step` and `error`), and
+  `event=protocol_processed` (one per pipeline run with `plan_status` and the
+  `ready`/`failed`/`draft` counts). The ready and summary events use INFO, so
+  `LOG_LEVEL=INFO` is required; protocol-wide Organ failures are visible
+  through the `protocol_processed` counts.
 - Force retry and reprocess remove only generated output: Summary
   `summary-*` images plus `caption-summary-*` files, and the affected
   `topic-<slug>/` subfolders. Unrelated files and other Themenbeiträge are left
