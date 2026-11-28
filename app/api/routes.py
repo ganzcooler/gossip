@@ -1,15 +1,106 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
-from typing import Optional
+from sqlalchemy.orm import selectinload
 
+from app.core.config import ARTICLES_DIR
 from app.database import get_db
-from app.models import Protocol, Article
+from app.models import Protocol, Article, Post
+from app.services.llm_client import OpenRouterLLMClient
+from app.services.fact_checker import review_required
+from app.services.post_pipeline import PostPipeline
 from app.services.protocol_fetcher import fetch_protocols_job
-from app.services.protocol_processor import process_protocols_job
-from app.services import generate_insta_images_job
 
 router = APIRouter()
+
+
+def get_post_pipeline() -> PostPipeline:
+    """Build the default pipeline for the API; tests override this dependency."""
+    return PostPipeline(OpenRouterLLMClient(), ARTICLES_DIR)
+
+
+def _isoformat(value):
+    return value.isoformat() if value is not None else None
+
+
+def _serialize_post_summary(post):
+    """Compact post representation for protocol post listings."""
+    return {
+        "id": post.id,
+        "protocol_id": post.protocol_id,
+        "post_type": post.post_type,
+        "slug": post.slug,
+        "post_index": post.post_index,
+        "title": post.title,
+        "status": post.status,
+        "failed_step": post.failed_step,
+        "caption": post.caption,
+        "slide_count": len(post.slides),
+        "review_required": review_required(post.fact_check_json),
+        "created_at": _isoformat(post.created_at),
+        "updated_at": _isoformat(post.updated_at),
+    }
+
+
+def _serialize_slide(slide):
+    return {
+        "id": slide.id,
+        "slide_index": slide.slide_index,
+        "slide_type": slide.slide_type,
+        "pair_index": slide.pair_index,
+        "label": slide.label,
+        "headline": slide.headline,
+        "body": slide.body,
+        "alt_text": slide.alt_text,
+    }
+
+
+def _serialize_asset(asset):
+    return {
+        "id": asset.id,
+        "role": asset.role,
+        "prompt": asset.prompt,
+        "path": asset.path,
+        "status": asset.status,
+        "error": asset.error,
+        "model": asset.model,
+    }
+
+
+def _serialize_post_detail(post):
+    """Full post representation including ordered Folien and assets.
+
+    ``review_required`` stays a list-level warning flag; the detail exposes the
+    underlying ``fact_check_json`` instead.
+    """
+    data = _serialize_post_summary(post)
+    data.pop("review_required")
+    data.update(
+        {
+            "content_json": post.content_json,
+            "content_markdown": post.content_markdown,
+            "slide_plan_json": post.slide_plan_json,
+            "alt_text_json": post.alt_text_json,
+            "fact_check_json": post.fact_check_json,
+            "error": post.error,
+            "generator_version": post.generator_version,
+            "slides": [_serialize_slide(slide) for slide in post.slides],
+            "assets": [_serialize_asset(asset) for asset in post.assets],
+        }
+    )
+    return data
+
+
+async def _get_post_counts(db):
+    """Count Beiträge per status, with all three statuses always present."""
+    result = await db.execute(
+        select(Post.status, func.count(Post.id)).group_by(Post.status)
+    )
+    counts = {"draft": 0, "ready": 0, "failed": 0}
+    for status, count in result.all():
+        if status in counts:
+            counts[status] = count
+    return counts
 
 
 @router.get("/health")
@@ -90,6 +181,113 @@ async def get_protocol_articles(protocol_id: int, db: AsyncSession = Depends(get
     ]
 
 
+@router.get("/protocols/{protocol_id}/posts")
+async def get_protocol_posts(protocol_id: int, db: AsyncSession = Depends(get_db)):
+    """List a protocol's Beiträge ordered by their position."""
+    protocol_result = await db.execute(
+        select(Protocol.id).where(Protocol.id == protocol_id)
+    )
+    if protocol_result.scalar_one_or_none() is None:
+        raise HTTPException(status_code=404, detail="Protocol not found")
+
+    result = await db.execute(
+        select(Post)
+        .options(selectinload(Post.slides))
+        .where(Post.protocol_id == protocol_id)
+        .order_by(Post.post_index, Post.id)
+    )
+    posts = result.scalars().all()
+
+    return [_serialize_post_summary(post) for post in posts]
+
+
+@router.get("/posts/{post_id}")
+async def get_post(post_id: int, db: AsyncSession = Depends(get_db)):
+    """Get one Beitrag with its ordered Folien and assets."""
+    result = await db.execute(
+        select(Post)
+        .options(selectinload(Post.slides), selectinload(Post.assets))
+        .where(Post.id == post_id)
+    )
+    post = result.scalar_one_or_none()
+
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+
+    return _serialize_post_detail(post)
+
+
+@router.post("/posts/{post_id}/retry")
+async def retry_post(
+    post_id: int,
+    force: bool = False,
+    db: AsyncSession = Depends(get_db),
+    pipeline: PostPipeline = Depends(get_post_pipeline),
+):
+    """Retry one failed Beitrag, optionally restarting at the writer."""
+    result = await db.execute(
+        select(Post)
+        .options(selectinload(Post.slides), selectinload(Post.assets))
+        .where(Post.id == post_id)
+    )
+    post = result.scalar_one_or_none()
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+
+    await pipeline.retry_post(post, db, force=force)
+
+    refreshed = await db.execute(
+        select(Post)
+        .options(selectinload(Post.slides), selectinload(Post.assets))
+        .where(Post.id == post_id)
+        .execution_options(populate_existing=True)
+    )
+    post = refreshed.scalar_one_or_none()
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+    return _serialize_post_detail(post)
+
+
+@router.post("/protocols/{protocol_id}/reprocess")
+async def reprocess_protocol(
+    protocol_id: int,
+    db: AsyncSession = Depends(get_db),
+    pipeline: PostPipeline = Depends(get_post_pipeline),
+):
+    """Rebuild a protocol's Redaktionsplan and all Beiträge."""
+    result = await db.execute(
+        select(Protocol).where(Protocol.id == protocol_id)
+    )
+    protocol = result.scalar_one_or_none()
+    if not protocol:
+        raise HTTPException(status_code=404, detail="Protocol not found")
+
+    pipeline_result = await pipeline.reprocess_protocol(protocol, db)
+
+    counts = {"draft": 0, "ready": 0, "failed": 0}
+    for post in pipeline_result.posts:
+        if post.status in counts:
+            counts[post.status] += 1
+
+    return {
+        "protocol_id": protocol.id,
+        "processed": bool(protocol.processed),
+        "plan_status": pipeline_result.plan_status,
+        "post_counts": counts,
+        "posts": [
+            {
+                "post_id": post.post_id,
+                "post_type": post.post_type,
+                "slug": post.slug,
+                "status": post.status,
+                "failed_step": post.failed_step,
+                "error": post.error,
+            }
+            for post in pipeline_result.posts
+        ],
+    }
+
+
 @router.get("/stats")
 async def get_stats(db: AsyncSession = Depends(get_db)):
     """Get system statistics."""
@@ -111,12 +309,13 @@ async def get_stats(db: AsyncSession = Depends(get_db)):
         "total_protocols": total_protocols,
         "processed_protocols": processed_protocols,
         "unprocessed_protocols": total_protocols - processed_protocols,
-        "total_articles": total_articles
+        "total_articles": total_articles,
+        "post_counts": await _get_post_counts(db),
     }
 
 
 # ============================================================================
-# Pipeline Trigger Endpoints
+# Protocol Ingestion Trigger Endpoints
 # ============================================================================
 
 @router.post("/pipeline/fetch")
@@ -134,94 +333,6 @@ async def trigger_fetch_protocols(db: AsyncSession = Depends(get_db)):
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to fetch protocols: {str(e)}")
-
-
-@router.post("/pipeline/process")
-async def trigger_process_protocols(db: AsyncSession = Depends(get_db)):
-    """
-    Manually trigger processing unprocessed protocols.
-    This generates articles, images, and Instagram content.
-    """
-    try:
-        processed_count = await process_protocols_job(db)
-        return {
-            "status": "success",
-            "processed": processed_count,
-            "message": f"{processed_count} protocols processed"
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to process protocols: {str(e)}")
-
-
-@router.post("/pipeline/run")
-async def trigger_pipeline_run(db: AsyncSession = Depends(get_db)):
-    """
-    Manually trigger a full pipeline run:
-    1. Fetch protocols from SessionNet
-    2. Process unprocessed protocols
-    """
-    try:
-        # Step 1: Fetch protocols
-        protocols_found = await fetch_protocols_job(db)
-
-        # Step 2: Process protocols
-        processed_count = await process_protocols_job(db)
-
-        return {
-            "status": "success",
-            "fetch_result": {
-                "protocols_found": protocols_found
-            },
-            "process_result": {
-                "processed": processed_count
-            },
-            "message": f"Pipeline completed: {protocols_found} fetched, {processed_count} processed"
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Pipeline run failed: {str(e)}")
-
-
-@router.post("/pipeline/generate-insta")
-async def trigger_generate_insta(
-    protocol_id: Optional[int] = None,
-    db: AsyncSession = Depends(get_db)
-):
-    """
-    Manually trigger Instagram image generation.
-    - Gate 1: Folder exists on disk	({ARTICLES_DIR}/{session_date}_{normalized_title})
-    - Gate 2: Source images exist (image_*.jpg or image_*.png)
-    - Gate 3: Articles with content (articles with non-empty content in SQL-DB)
-    
-    Args:
-        protocol_id: Optional specific protocol ID to process.
-                    If not provided, processes all eligible protocols.
-    """
-    # Check if specific protocol exists (404 case)
-    if protocol_id is not None:
-        result = await db.execute(
-            select(Protocol).where(Protocol.id == protocol_id)
-        )
-        protocol = result.scalar_one_or_none()
-        if not protocol:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Protocol {protocol_id} not found"
-            )
-    
-    # Run the job
-    result = await generate_insta_images_job(db, protocol_id)
-    
-    # Handle validation failure for specific protocol (400 case)
-    if protocol_id is not None and result["failed"] == 1:
-        # Find the failed protocol detail
-        for detail in result.get("details", []):
-            if detail.get("protocol_id") == protocol_id and detail.get("reason"):
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Validation failed: {detail['reason']}"
-                )
-    
-    return result
 
 
 @router.get("/pipeline/status")
@@ -250,5 +361,6 @@ async def get_pipeline_status(db: AsyncSession = Depends(get_db)):
         "unprocessed_protocols": unprocessed_protocols,
         "total_protocols": total_protocols,
         "total_articles": total_articles,
-        "ready_to_process": unprocessed_protocols > 0
+        "ready_to_process": unprocessed_protocols > 0,
+        "post_counts": await _get_post_counts(db),
     }

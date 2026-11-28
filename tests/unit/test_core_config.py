@@ -87,7 +87,7 @@ class TestConfig:
         importlib.reload(config)
 
         assert config.OPENROUTER_TEXT_MODEL == "deepseek/deepseek-v4.1-flash-1017"
-        assert config.OPENROUTER_IMAGE_MODEL == "google/gemini-3.1-flash-image"
+        assert config.OPENROUTER_IMAGE_MODEL == "bytedance-seed/seedream-5-0-flash"
         assert config.OPENROUTER_REASONING_EFFORT == "max"
         assert config.OPENROUTER_BASE_URL == "https://openrouter.ai/api/v1"
 
@@ -104,6 +104,92 @@ class TestConfig:
         assert config.OPENROUTER_TEXT_MODEL == "custom/text-model"
         assert config.OPENROUTER_IMAGE_MODEL == "custom/image-model"
         assert config.OPENROUTER_REASONING_EFFORT == "high"
+
+    def test_image_artifact_threshold_defaults(self, monkeypatch):
+        """Test the calibrated per-question artifact thresholds."""
+        for name in (
+            "IMAGE_ARTIFACT_BORDER_OR_BLANK_AREA_THRESHOLD",
+            "IMAGE_ARTIFACT_PANEL_OR_SEAM_THRESHOLD",
+            "IMAGE_ARTIFACT_WATERMARK_OR_OVERLAY_THRESHOLD",
+            "IMAGE_ARTIFACT_ROTATION_THRESHOLD",
+            "IMAGE_ARTIFACT_MINOR_THRESHOLD",
+        ):
+            monkeypatch.delenv(name, raising=False)
+
+        from app.core import config
+
+        importlib.reload(config)
+
+        assert config.IMAGE_ARTIFACT_THRESHOLDS == {
+            "border_or_blank_area": 0.5,
+            "panel_or_seam": 0.5,
+            "watermark_or_overlay": 0.8,
+            "rotation": 0.6,
+            "minor": 0.5,
+        }
+
+    def test_image_artifact_thresholds_can_be_overridden(self, monkeypatch):
+        """Test every artifact threshold can be raised or lowered by ENV."""
+        monkeypatch.setenv("IMAGE_ARTIFACT_BORDER_OR_BLANK_AREA_THRESHOLD", "0.7")
+        monkeypatch.setenv("IMAGE_ARTIFACT_WATERMARK_OR_OVERLAY_THRESHOLD", "0.8")
+
+        from app.core import config
+
+        importlib.reload(config)
+
+        assert config.IMAGE_ARTIFACT_THRESHOLDS["border_or_blank_area"] == 0.7
+        assert config.IMAGE_ARTIFACT_THRESHOLDS["watermark_or_overlay"] == 0.8
+        assert config.IMAGE_ARTIFACT_THRESHOLDS["panel_or_seam"] == 0.5
+
+    def test_image_artifact_threshold_must_be_a_probability(self, monkeypatch):
+        """Test invalid thresholds fail at configuration load time."""
+        monkeypatch.setenv("IMAGE_ARTIFACT_BORDER_OR_BLANK_AREA_THRESHOLD", "1.5")
+
+        from app.core import config
+
+        with pytest.raises(ValueError, match="between 0.0 and 1.0"):
+            importlib.reload(config)
+
+        monkeypatch.delenv("IMAGE_ARTIFACT_BORDER_OR_BLANK_AREA_THRESHOLD")
+        importlib.reload(config)
+
+    def test_fact_check_protocol_char_limit_defaults_to_200000(self, monkeypatch):
+        """The Protokoll context limit defaults to 200,000 characters."""
+        monkeypatch.delenv("FACT_CHECK_PROTOCOL_CHAR_LIMIT", raising=False)
+
+        from app.core import config
+
+        importlib.reload(config)
+
+        assert config.FACT_CHECK_PROTOCOL_CHAR_LIMIT == 200_000
+
+    def test_fact_check_protocol_char_limit_can_be_overridden(self, monkeypatch):
+        """The Protokoll context limit is configurable through the environment."""
+        monkeypatch.setenv("FACT_CHECK_PROTOCOL_CHAR_LIMIT", "12345")
+
+        from app.core import config
+
+        importlib.reload(config)
+
+        assert config.FACT_CHECK_PROTOCOL_CHAR_LIMIT == 12_345
+
+        monkeypatch.delenv("FACT_CHECK_PROTOCOL_CHAR_LIMIT")
+        importlib.reload(config)
+
+    @pytest.mark.parametrize("value", ["0", "-5"])
+    def test_fact_check_protocol_char_limit_must_be_positive(
+        self, monkeypatch, value
+    ):
+        """A non-positive Protokoll limit is rejected at configuration load time."""
+        monkeypatch.setenv("FACT_CHECK_PROTOCOL_CHAR_LIMIT", value)
+
+        from app.core import config
+
+        with pytest.raises(ValueError, match="FACT_CHECK_PROTOCOL_CHAR_LIMIT"):
+            importlib.reload(config)
+
+        monkeypatch.delenv("FACT_CHECK_PROTOCOL_CHAR_LIMIT")
+        importlib.reload(config)
 
     def test_api_call_delay_configured(self, mock_env_vars):
         """Test API call delay is configured."""

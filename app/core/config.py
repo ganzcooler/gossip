@@ -43,11 +43,59 @@ OPENROUTER_TEXT_MODEL = os.getenv(
     "OPENROUTER_TEXT_MODEL", "deepseek/deepseek-v4.1-flash-1017"
 )
 OPENROUTER_IMAGE_MODEL = os.getenv(
-    "OPENROUTER_IMAGE_MODEL", "google/gemini-3.1-flash-image"
+    "OPENROUTER_IMAGE_MODEL", "bytedance-seed/seedream-5-0-flash"
 )
+OPENROUTER_DECISION_MODEL = os.getenv(
+    "OPENROUTER_DECISION_MODEL", "typesafe/jev-1.14"
+)
+OPENROUTER_DECISIONS_URL = os.getenv(
+    "OPENROUTER_DECISIONS_URL",
+    "https://openrouter.ai/api/alpha/decisions",
+)
+
+
+def _artifact_threshold(name: str, default: str) -> float:
+    value = float(os.getenv(name, default))
+    if not 0.0 <= value <= 1.0:
+        raise ValueError(f"{name} must be between 0.0 and 1.0")
+    return value
+
+
+IMAGE_ARTIFACT_THRESHOLDS = {
+    "border_or_blank_area": _artifact_threshold(
+        "IMAGE_ARTIFACT_BORDER_OR_BLANK_AREA_THRESHOLD", "0.5"
+    ),
+    "panel_or_seam": _artifact_threshold(
+        "IMAGE_ARTIFACT_PANEL_OR_SEAM_THRESHOLD", "0.5"
+    ),
+    "watermark_or_overlay": _artifact_threshold(
+        "IMAGE_ARTIFACT_WATERMARK_OR_OVERLAY_THRESHOLD", "0.8"
+    ),
+    "rotation": _artifact_threshold(
+        "IMAGE_ARTIFACT_ROTATION_THRESHOLD", "0.6"
+    ),
+    "minor": _artifact_threshold(
+        "IMAGE_ARTIFACT_MINOR_THRESHOLD", "0.5"
+    ),
+}
 OPENROUTER_REASONING_EFFORT = os.getenv("OPENROUTER_REASONING_EFFORT", "max")
 OPENROUTER_SITE_URL = os.getenv("OPENROUTER_SITE_URL", "https://gossip.dano1.de")
 OPENROUTER_APP_NAME = os.getenv("OPENROUTER_APP_NAME", "Gossip")
+
+# --- Fact check ---
+
+
+def _positive_int(name: str, default: str) -> int:
+    value = int(os.getenv(name, default))
+    if value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+FACT_CHECK_PROTOCOL_CHAR_LIMIT = _positive_int(
+    "FACT_CHECK_PROTOCOL_CHAR_LIMIT", "200000"
+)
+
 
 # --- API Call Settings ---
 API_CALL_DELAY_SECONDS = 1
