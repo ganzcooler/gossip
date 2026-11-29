@@ -1,6 +1,7 @@
 """Per-post retry state machine against a real PostgreSQL schema."""
 
 import io
+import logging
 from datetime import date
 
 import pytest
@@ -871,6 +872,48 @@ async def test_retry_source_retrieval_retrieves_anchors_then_writes(
     assert result.status == "ready"
 
 
+async def test_retry_source_retrieval_failure_logs_one_post_failed(
+    postgres_session, tmp_path, caplog
+):
+    plan = _plan()
+    protocol, pipeline, posts = await _run_success(
+        postgres_session, tmp_path, FakeLLMClient(), plan
+    )
+    summary, _ = posts
+    await _simulate_failure(
+        postgres_session, tmp_path, protocol, summary, plan, "source_retrieval"
+    )
+    protocol.pdf_text = "TOP 1 Ganz anderer Text ohne die Anker."
+    await postgres_session.commit()
+
+    caplog.clear()
+    caplog.set_level(logging.INFO, logger="app.services.post_pipeline")
+    result = await pipeline.retry_post(summary, postgres_session)
+
+    summary = await _reload_post(postgres_session, summary.id)
+    assert result.status == "failed"
+    assert summary.status == "failed"
+    assert summary.failed_step == "source_retrieval"
+
+    event_messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "app.services.post_pipeline"
+    ]
+    failed_events = [
+        message
+        for message in event_messages
+        if message.startswith("event=post_failed ")
+    ]
+    assert len(failed_events) == 1
+    assert f"post_id={summary.id}" in failed_events[0]
+    assert "failed_step=source_retrieval" in failed_events[0]
+    assert not any(
+        message.startswith("event=post_ready ")
+        for message in event_messages
+    )
+
+
 async def test_retry_unknown_step_with_draft_resumes_at_earliest_missing_artifact(
     postgres_session, tmp_path
 ):
@@ -892,7 +935,9 @@ async def test_retry_unknown_step_with_draft_resumes_at_earliest_missing_artifac
     assert result.status == "ready"
 
 
-async def test_retry_after_writer_failure_reaches_ready(postgres_session, tmp_path):
+async def test_retry_after_writer_failure_reaches_ready(
+    postgres_session, tmp_path, caplog
+):
     plan = _plan()
     fake = FakeLLMClient(
         json_responses={
@@ -925,6 +970,8 @@ async def test_retry_after_writer_failure_reaches_ready(postgres_session, tmp_pa
     assert summary.failed_step == "writer"
     assert protocol.processed is True
 
+    caplog.clear()
+    caplog.set_level(logging.INFO, logger="app.services.post_pipeline")
     _script_summary_retry(fake, plan, "writer")
     start = len(fake.calls)
     result = await pipeline.retry_post(summary, postgres_session)
@@ -936,6 +983,23 @@ async def test_retry_after_writer_failure_reaches_ready(postgres_session, tmp_pa
     assert summary.status == "ready"
     assert summary.failed_step is None
     assert protocol.processed is True
+
+    event_messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "app.services.post_pipeline"
+    ]
+    ready_events = [
+        message
+        for message in event_messages
+        if message.startswith("event=post_ready ")
+    ]
+    assert len(ready_events) == 1
+    assert f"post_id={summary.id}" in ready_events[0]
+    assert not any(
+        message.startswith("event=post_failed ")
+        for message in event_messages
+    )
 
 
 async def test_force_retry_updates_the_title_from_the_new_draft(
@@ -970,7 +1034,7 @@ async def test_force_retry_updates_the_title_from_the_new_draft(
 
 
 async def test_second_failure_keeps_failed_with_the_new_step(
-    postgres_session, tmp_path
+    postgres_session, tmp_path, caplog
 ):
     plan = _plan()
     fake = FakeLLMClient(
@@ -1000,6 +1064,8 @@ async def test_second_failure_keeps_failed_with_the_new_step(
     summary, _ = await _posts(postgres_session, protocol)
     assert summary.failed_step == "writer"
 
+    caplog.clear()
+    caplog.set_level(logging.INFO, logger="app.services.post_pipeline")
     fake.script_json("summary_writer", _summary_draft(plan))
     fake.script_json("summary_fact_check", FactCheckResult(issues=[]))
     fake.script_json("caption_writer", LLMSchemaError("caption broke"))
@@ -1013,6 +1079,16 @@ async def test_second_failure_keeps_failed_with_the_new_step(
     assert summary.content_json["draft"]["cover_title"] == plan.summary_title
     assert summary.fact_check_json["passed"] is True
     assert protocol.processed is True
+
+    failed_events = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "app.services.post_pipeline"
+        and record.getMessage().startswith("event=post_failed ")
+    ]
+    assert len(failed_events) == 1
+    assert f"post_id={summary.id}" in failed_events[0]
+    assert "failed_step=caption" in failed_events[0]
 
 
 async def test_force_retry_clears_only_that_post_and_reuses_plan_and_excerpts(
