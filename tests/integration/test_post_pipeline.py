@@ -729,7 +729,7 @@ async def test_unknown_organ_fails_every_planned_post_but_keeps_the_plan(
 ):
     caplog.set_level(logging.INFO, logger="app.services.post_pipeline")
     protocol, result, _ = await _run(
-        postgres_session, tmp_path, plan=_plan(), title="Jugendausschuss"
+        postgres_session, tmp_path, plan=_plan(), title="Unbekanntes Gremium"
     )
 
     plan_row = await _plan_row(postgres_session, protocol)

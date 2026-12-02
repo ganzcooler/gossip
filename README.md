@@ -712,6 +712,15 @@ OPENROUTER_API_KEY=... \
   pytest -m manual tests/manual/test_e2e_smoke.py
 ```
 
+When run from the host checkout, `scripts/run-e2e-smoke.sh` does the same:
+it sources `.env`, replaces the container-only `ARTICLES_DIR`/`LOGS_DIR`
+paths with the checkout paths, defaults `TEST_DATABASE_URL` to the local test
+database, and forwards extra arguments to pytest:
+
+```bash
+scripts/run-e2e-smoke.sh
+```
+
 The test inserts a sanitized `Gemeinderat` fixture protocol (fixed date, no
 real personal data), starts the pipeline with
 `POST /api/protocols/{id}/reprocess`, and asserts the Summary-Beitrag and
