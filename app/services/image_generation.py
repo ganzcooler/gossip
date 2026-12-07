@@ -140,11 +140,6 @@ def with_artifact_retry_suffix(prompt: str) -> str:
     return f"{prompt}\n\n{ARTIFACT_RETRY_SUFFIX}"
 
 
-def _retry_prompt(prompt: str) -> str:
-    """Reinforce the desired single scene without naming rejected defect keys."""
-    return with_artifact_retry_suffix(prompt)
-
-
 def _save_rejected_attempt(
     rejected_dir: Path | None,
     *,
@@ -265,7 +260,9 @@ async def _generate_guarded_art(
     verdict = None
 
     for attempt in range(1, MAX_IMAGE_ATTEMPTS + 1):
-        attempt_prompt = style_prompt if attempt == 1 else _retry_prompt(style_prompt)
+        attempt_prompt = (
+            style_prompt if attempt == 1 else with_artifact_retry_suffix(style_prompt)
+        )
         try:
             payload = await llm.generate_image(
                 role=role,
