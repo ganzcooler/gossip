@@ -20,6 +20,7 @@ from datetime import date, datetime
 from pydantic import BaseModel
 
 from app.core import config
+from app.core.image_prompt_style import POSITIVE_SINGLE_SCENE_DESCRIPTION
 from app.core.post_models import (
     SourceExcerpt,
     SummaryBrief,
@@ -242,14 +243,13 @@ def _brief_block(briefs: Sequence[SummaryBrief]) -> str:
 
 # Shared by the Summary and topic visual-prompt builders so one style change
 # cannot drift between the two families.
-_PHOTOREALISM_GUARDRAILS = """- Photorealistic editorial and reportage photography with natural light, \
+_PHOTOREALISM_GUARDRAILS = f"""- Photorealistic editorial and reportage photography with natural light, \
 real materials and a believable scene.
-- Continuous scene detail into every corner; no empty, flat-colour or white \
-areas.
+- {POSITIVE_SINGLE_SCENE_DESCRIPTION}
+- No empty, flat-colour or white areas.
 - No illustration, cartoon, drawing, watercolour or 3D render. No fabricated \
 documentary evidence.
-- No frame, border, passepartout, polaroid edge, picture-in-picture \
-composition, collage, split screen or vignette."""
+- No frame, border, passepartout, polaroid edge or vignette."""
 
 
 _COVER_SATIRE_INSTRUCTION = """- Give the cover a dry, gently sarcastic, slightly exaggerated editorial \
@@ -688,9 +688,8 @@ Your previous attempt was rejected:
 Deliver completely new, valid image prompts. The JSON object must contain \
 exactly {total_prompts} image prompts: 1 cover_prompt, {pair_count} \
 artwork_prompts{single_feedback}. Every artwork prompt must describe one \
-continuous photograph and must not mention seams, panels, splits, halves, \
-diptychs, triptychs or left/right portions. Each artwork prompt produces a \
-separate image; do not combine two pair scenes into one prompt.
+continuous photograph. {POSITIVE_SINGLE_SCENE_DESCRIPTION} Each artwork prompt \
+produces a separate image; do not combine two pair scenes into one prompt.
 """
 
     single_task = ""
@@ -707,9 +706,9 @@ separate image; do not combine two pair scenes into one prompt.
             "Describe one continuous scene."
         )
         single_guardrail = (
-            "\n- The single_prompt must describe one continuous scene with a "
-            "complete, detailed middle; no calm, empty or deliberately cleared "
-            "area and no visible centre panel."
+            "\n- The single_prompt must keep a complete, detailed middle; no "
+            "calm, empty or deliberately cleared area. "
+            f"{POSITIVE_SINGLE_SCENE_DESCRIPTION}"
         )
 
     return f"""You are the visual-prompt writer for Gossip Rosdorf. You write \
@@ -739,10 +738,9 @@ dry, gently sarcastic, slightly exaggerated editorial twist: exaggerate props, \
 scale or everyday details for visual humour, but keep the scene photorealistic, \
 good-natured and free of caricatures of real people.
 - artwork_prompts: exactly {pair_count} separate {artwork_word}, one per 4:5 \
-artwork pair. Every prompt must describe one ordinary, uninterrupted photograph \
-with a single continuous scene. Do not describe separate panels, halves or a \
-diptych within one prompt, and do not combine multiple pair scenes into one \
-prompt. The renderer performs any later cropping invisibly.{single_task}
+artwork pair. Every prompt must describe one ordinary, uninterrupted photograph. \
+{POSITIVE_SINGLE_SCENE_DESCRIPTION} Do not combine multiple pair scenes into \
+one prompt. The renderer performs any later cropping invisibly.{single_task}
 - All {prompt_values} must be English only.
 
 ## Design guardrails
@@ -763,8 +761,8 @@ or campaign branding.
 naturally textured space for the logo, title and organ badge, but do not empty \
 the scene for it.
 - Every artwork prompt must be one single continuous photograph. Keep \
-important motifs away from the extreme outer edges of the 4:5 frame. Do not add \
-a vertical divider or any composition that looks like two separate pictures.
+important motifs away from the extreme outer edges of the 4:5 frame. \
+{POSITIVE_SINGLE_SCENE_DESCRIPTION}
 - 4:5 feed composition.
 - No added graphic overlays, watermarks or composited branding; branding comes \
 exclusively from the renderer.

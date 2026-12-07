@@ -26,6 +26,11 @@ from app.core.post_prompts import (
 )
 from app.services.caption_writer import CAPTION_FIRST_LINE
 
+POSITIVE_SINGLE_SCENE = (
+    "One single, continuous scene that fills the entire frame edge to edge, "
+    "with natural detail continuing across the whole image."
+)
+
 PROTOCOL_TEXT = (
     "TOP 1 Begrüßung\n"
     "Der Vorsitzende eröffnet die Sitzung.\n"
@@ -768,10 +773,14 @@ def test_summary_visual_prompt_contains_only_the_draft_and_design_guardrails():
     for point in DRAFT.points:
         assert point.heading in prompt
     assert "9:16" in prompt
+    assert POSITIVE_SINGLE_SCENE in prompt
     assert "Photorealistic editorial and reportage photography" in prompt
     assert "natural light" in prompt
     assert "No illustration" in prompt
     assert "No frame" in prompt
+    assert "picture-in-picture" not in prompt
+    assert "collage" not in prompt
+    assert "split screen" not in prompt
     assert "lively, believable civic scene" in prompt
     assert "Adults of different ages" in prompt
     assert "Do not show recognizable minors" in prompt
@@ -830,9 +839,24 @@ def test_topic_visual_prompt_contains_only_the_draft_and_pair_count():
     assert "3 artwork_prompts" in prompt
     assert "0 single_prompt values" in prompt
     assert "4:5" in prompt
+    assert POSITIVE_SINGLE_SCENE in prompt
     assert "Photorealistic editorial and reportage photography" in prompt
     assert "No illustration" in prompt
     assert "No frame" in prompt
+    for forbidden in (
+        "seams",
+        "panels",
+        "splits",
+        "halves",
+        "diptychs",
+        "triptychs",
+        "left/right",
+        "picture-in-picture",
+        "collage",
+        "split screen",
+        "vertical divider",
+    ):
+        assert forbidden not in prompt
     assert "continuous horizon" in prompt
     assert "Adults of different ages" in prompt
     assert "Do not show recognizable minors" in prompt
@@ -867,6 +891,8 @@ def test_topic_visual_prompt_requests_a_dedicated_single_prompt():
     assert "outer areas may be cropped" in prompt
     assert "no calm, empty" in prompt
     assert "single_prompt values" in prompt
+    assert POSITIVE_SINGLE_SCENE in prompt
+    assert "no visible centre panel" not in prompt
 
 
 def test_topic_visual_prompt_without_single_requests_zero_single_prompts():
@@ -908,3 +934,7 @@ def test_topic_visual_prompt_appends_validation_feedback():
     assert "exactly 3 image prompts" in prompt
     assert "2 artwork_prompts" in prompt
     assert prompt.index("Correction Note") < prompt.index("## Output format")
+    correction = prompt.split("## Correction Note", 1)[1].split("## Task", 1)[0]
+    assert POSITIVE_SINGLE_SCENE in correction
+    assert "must not mention seams" not in correction
+    assert "diptychs, triptychs or left/right portions" not in correction

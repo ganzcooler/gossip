@@ -18,6 +18,11 @@ from app.services.visual_prompts import (
 )
 from tests.support.fake_llm import FakeLLMClient
 
+POSITIVE_SINGLE_SCENE = (
+    "One single, continuous scene that fills the entire frame edge to edge, "
+    "with natural detail continuing across the whole image."
+)
+
 PROTOCOL_TEXT = "TOP 5 Haushalt\nDer Rat beschließt den Haushalt einstimmig.\n"
 
 
@@ -59,6 +64,10 @@ async def test_visual_prompt_writer_gets_only_the_summary_draft():
     assert _draft().points[0].heading in call.prompt
     assert "Photorealistic editorial and reportage photography" in call.prompt
     assert "No frame" in call.prompt
+    assert POSITIVE_SINGLE_SCENE in call.prompt
+    assert "picture-in-picture" not in call.prompt
+    assert "collage" not in call.prompt
+    assert "split screen" not in call.prompt
     assert "atmosphärische Illustration" not in call.prompt
     assert PROTOCOL_TEXT not in call.prompt
     assert "Themenbrief" not in call.prompt
@@ -130,6 +139,21 @@ async def test_topic_visual_prompt_writer_gets_only_its_draft_and_pair_count():
     assert "Return exactly 3 image prompts" in call.prompt
     assert "Photorealistic editorial and reportage photography" in call.prompt
     assert "No frame" in call.prompt
+    assert POSITIVE_SINGLE_SCENE in call.prompt
+    for forbidden in (
+        "seams",
+        "panels",
+        "splits",
+        "halves",
+        "diptychs",
+        "triptychs",
+        "left/right",
+        "picture-in-picture",
+        "collage",
+        "split screen",
+        "vertical divider",
+    ):
+        assert forbidden not in call.prompt
     assert "atmosphärische Illustration" not in call.prompt
     assert PROTOCOL_TEXT not in call.prompt
     assert "Summary" not in call.prompt
@@ -157,6 +181,8 @@ async def test_topic_visual_prompt_writer_requests_a_dedicated_single_prompt():
     assert "single_prompt" in fake.calls[0].prompt
     assert "middle third" in fake.calls[0].prompt
     assert "outer areas may be cropped" in fake.calls[0].prompt
+    assert POSITIVE_SINGLE_SCENE in fake.calls[0].prompt
+    assert "no visible centre panel" not in fake.calls[0].prompt
 
 
 async def test_topic_visual_prompt_writer_retries_a_missing_single_prompt():
@@ -277,14 +303,14 @@ async def test_topic_visual_prompt_writer_rejects_the_wrong_artwork_count_after_
     assert len(fake.calls) == 2
 
 
-async def test_topic_visual_prompt_writer_retries_split_composition_language():
+async def test_topic_visual_prompt_writer_retries_explicit_split_composition_language():
     fake = FakeLLMClient(
         json_responses={
             TOPIC_VISUAL_PROMPTS_ROLE: [
                 TopicVisualPrompts(
                     cover_prompt="Cover",
                     artwork_prompts=[
-                        "A room split into two halves with a centre seam",
+                        "A room arranged as a diptych with a centre seam",
                         "A clean continuous scene",
                     ],
                 ),
@@ -306,8 +332,13 @@ async def test_topic_visual_prompt_writer_retries_split_composition_language():
         "A clean continuous scene",
     ]
     assert len(fake.calls) == 2
-    assert "split composition" in fake.calls[1].prompt
-    assert "Describe one continuous photograph" in fake.calls[1].prompt
+    correction = fake.calls[1].prompt
+    assert "described more than one scene" in correction
+    assert "Every prompt must describe one single continuous scene" in correction
+    assert POSITIVE_SINGLE_SCENE in correction
+    assert "diptych/triptych" in correction
+    assert "centre seam" in correction
+    assert "without seams, panels, halves or left/right portions" not in correction
 
 
 async def test_topic_visual_prompt_writer_rejects_split_language_after_retry():
@@ -324,10 +355,72 @@ async def test_topic_visual_prompt_writer_rejects_split_language_after_retry():
         }
     )
 
-    with pytest.raises(VisualPromptError, match="split composition"):
+    with pytest.raises(VisualPromptError, match="more than one scene"):
         await write_topic_visual_prompts(_topic_draft(), 2, fake)
 
     assert len(fake.calls) == 2
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "A diptych of two council scenes",
+        "A triptych of the market square",
+        "A split screen showing the budget debate",
+        "A multi-panel composition of the town hall",
+        "Two panels of the council chamber",
+        "The left half shows the mayor speaking",
+        "The right portion shows the audience",
+        "The left third shows the entrance",
+        "A vertical divider runs through the scene",
+        "A collage of council moments",
+        "A picture-in-picture inset of the budget chart",
+        "An image pair composition of the market square",
+        "A centre seam divides the room",
+    ],
+)
+async def test_topic_visual_prompt_writer_rejects_explicit_composition_terms(prompt):
+    broken = TopicVisualPrompts(
+        cover_prompt=prompt,
+        artwork_prompts=[
+            "A continuous council chamber scene",
+            "A clean continuous scene",
+        ],
+    )
+    fake = FakeLLMClient(
+        json_responses={
+            TOPIC_VISUAL_PROMPTS_ROLE: [broken, broken],
+        }
+    )
+
+    with pytest.raises(VisualPromptError, match="more than one scene"):
+        await write_topic_visual_prompts(_topic_draft(), 2, fake)
+
+    assert len(fake.calls) == 2
+
+
+async def test_topic_visual_prompt_writer_accepts_natural_scene_language():
+    fake = FakeLLMClient(
+        json_responses={
+            TOPIC_VISUAL_PROMPTS_ROLE: [
+                TopicVisualPrompts(
+                    cover_prompt="The seam of her coat catches the light.",
+                    artwork_prompts=[
+                        "The council split over the budget, leaning in over "
+                        "the papers.",
+                        "A wooden panel on the wall and a crowd divided into "
+                        "halves around the entrance.",
+                    ],
+                )
+            ]
+        }
+    )
+
+    result = await write_topic_visual_prompts(_topic_draft(), 2, fake)
+
+    assert result.cover_prompt == "The seam of her coat catches the light."
+    assert result.artwork_prompts[0].startswith("The council split over")
+    assert len(fake.calls) == 1
 
 
 async def test_topic_visual_prompt_writer_leaves_authentication_errors_to_the_pipeline():
