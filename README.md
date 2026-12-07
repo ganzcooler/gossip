@@ -47,12 +47,13 @@ readable through the API.
    domain terms and reader-facing values are allowed. The cover prompt
    asks for photorealistic editorial and reportage photography with a dry,
    gently sarcastic, slightly exaggerated twist, while a fixed deterministic
-   suffix is appended before every image-provider call. The shared guardrails
-   allow fictional adults, scene text, numbers, signs, logos, coats of arms and
-   lettering, and ask for one single, continuous scene that fills the entire
-   frame edge to edge with natural detail across the whole image. They still
-   forbid illustration, comic, drawing, watercolour, 3D render, frames,
-   borders, passepartouts, polaroid edges and vignettes. Image
+   suffix is appended before every image-provider call and repeats the positive
+   single-scene description. The shared guardrails allow fictional adults, scene
+   text, numbers, signs, logos, coats of arms and lettering, and ask for one
+   single, continuous scene that fills the entire frame edge to edge with
+   natural detail across the whole image. They still forbid illustration, comic,
+   drawing, watercolour, 3D render, frames, borders, passepartouts, polaroid
+   edges and vignettes. Image
    generation requests a 9:16 image through the LLM port, center-fits it to
    exactly 1080×1920, and substitutes the deterministic blue brand fallback if
    the provider or payload fails. The final normalized cover is inspected by
@@ -63,10 +64,11 @@ readable through the API.
    Jev receives a proportional downscale capped at 1568 px
    per side; the stored asset keeps the full publication size. A defect
    probability above the question-specific threshold triggers one retry with a
-   stronger full-bleed/no-artifact prompt suffix and the rejected defect
-   classes. A persistent defect, a refusal or an unavailable verdict is
-   fail-closed: the cover uses the brand fallback and the asset is recorded with
-   status `fallback` and an explanatory error. The renderer writes the cover and
+   stronger full-bleed prompt suffix that repeats the positive single-scene
+   description; the rejected defect classes stay in logs and rejected-attempt
+   metadata instead of the prompt. A persistent defect, a refusal or an
+   unavailable verdict is fail-closed: the cover uses the brand fallback and the
+   asset is recorded with status `fallback` and an explanatory error. The renderer writes the cover and
    two to six cards as `summary-<date>-story-<frame>.png` plus exactly one
    `caption-summary-summary.txt` into the protocol folder. Only after the whole
    story and caption are written does the Summary-Beitrag become `ready`.
@@ -108,15 +110,18 @@ readable through the API.
    or "split" in natural scene detail are accepted. A second rejected response
    fails that Themenbeitrag at `visual_prompts`. These English prompts use the
    same photorealistic editorial/reportage style,
-   allow fictional adults and scene text, and add the deterministic no-frame
-   suffix. The cover also receives the deterministic satire suffix.
+   allow fictional adults and scene text, and add the deterministic style
+   suffix that repeats the positive single-scene description and the remaining
+   no-frame guardrails. The cover also receives the deterministic satire suffix.
    Image generation requests 4:5 artwork,
    normalizes the cover to 1080×1350, and center-crops each pair to 720×1350 or
    a final unpaired strip to 360×1350. The decision-model artifact check runs
    on the exact final asset (normalized cover, cropped pair or cropped single
    strip), so a defect outside the visible crop is ignored. A flagged
    border/blank area, panel/seam, watermark/overlay, rotation or recognizable
-   minor triggers one stronger full-bleed retry with the rejected classes.
+   minor triggers one stronger full-bleed retry whose suffix repeats the
+   positive single-scene description; the rejected classes stay in logs and
+   rejected-attempt metadata instead of the prompt.
    Deliberate satirical exaggeration, unusual proportions and invented scene
    details are allowed and are not rejected by the artifact gate.
    The unpaired single strip has its own English image prompt and is composed
