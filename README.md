@@ -106,10 +106,10 @@ readable through the API.
    wording asks for one single, continuous scene that fills the entire frame
    edge to edge with natural detail across the whole image. A validator retries
    responses that explicitly describe multi-scene compositions such as
-   diptychs, split screens, panels or collages; ordinary words such as "seam"
-   or "split" in natural scene detail are accepted. A second rejected response
-   fails that Themenbeitrag at `visual_prompts`. These English prompts use the
-   same photorealistic editorial/reportage style,
+   diptychs, split screens, multi-panel layouts or collages; ordinary words such
+   as "seam" or "split" in natural scene detail are accepted. A second rejected
+   response fails that Themenbeitrag at `visual_prompts`. These English prompts
+   use the same photorealistic editorial/reportage style,
    allow fictional adults and scene text, and add the deterministic style
    suffix that repeats the positive single-scene description and the remaining
    no-frame guardrails. The cover also receives the deterministic satire suffix.
@@ -172,6 +172,7 @@ app/
 ├── api/routes.py              REST endpoints (fetch, stats, status, posts)
 ├── core/
 │   ├── config.py              Environment-backed settings
+│   ├── image_prompt_style.py  Shared positive single-scene wording for image prompts
 │   ├── post_models.py         Strict Pydantic models for pipeline I/O
 │   └── post_prompts.py        Pure prompt builders per LLM role
 ├── database.py                Async SQLAlchemy engine/session

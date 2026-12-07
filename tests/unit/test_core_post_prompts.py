@@ -5,6 +5,7 @@ from datetime import date
 
 import pytest
 
+from app.core.image_prompt_style import POSITIVE_SINGLE_SCENE_DESCRIPTION
 from app.core.post_models import (
     CaptionDraft,
     SourceExcerpt,
@@ -25,11 +26,6 @@ from app.core.post_prompts import (
     build_topic_writer_prompt,
 )
 from app.services.caption_writer import CAPTION_FIRST_LINE
-
-POSITIVE_SINGLE_SCENE = (
-    "One single, continuous scene that fills the entire frame edge to edge, "
-    "with natural detail continuing across the whole image."
-)
 
 PROTOCOL_TEXT = (
     "TOP 1 Begrüßung\n"
@@ -766,6 +762,13 @@ def test_caption_prompt_contains_draft_and_metadata_only():
     assert EXCERPTS[0].excerpt not in prompt
 
 
+def test_positive_single_scene_description_matches_the_agreed_wording():
+    assert POSITIVE_SINGLE_SCENE_DESCRIPTION == (
+        "One single, continuous scene that fills the entire frame edge to edge, "
+        "with natural detail continuing across the whole image."
+    )
+
+
 def test_summary_visual_prompt_contains_only_the_draft_and_design_guardrails():
     prompt = build_summary_visual_prompt(DRAFT)
 
@@ -773,7 +776,7 @@ def test_summary_visual_prompt_contains_only_the_draft_and_design_guardrails():
     for point in DRAFT.points:
         assert point.heading in prompt
     assert "9:16" in prompt
-    assert POSITIVE_SINGLE_SCENE in prompt
+    assert POSITIVE_SINGLE_SCENE_DESCRIPTION in prompt
     assert "Photorealistic editorial and reportage photography" in prompt
     assert "natural light" in prompt
     assert "No illustration" in prompt
@@ -839,7 +842,7 @@ def test_topic_visual_prompt_contains_only_the_draft_and_pair_count():
     assert "3 artwork_prompts" in prompt
     assert "0 single_prompt values" in prompt
     assert "4:5" in prompt
-    assert POSITIVE_SINGLE_SCENE in prompt
+    assert POSITIVE_SINGLE_SCENE_DESCRIPTION in prompt
     assert "Photorealistic editorial and reportage photography" in prompt
     assert "No illustration" in prompt
     assert "No frame" in prompt
@@ -891,7 +894,7 @@ def test_topic_visual_prompt_requests_a_dedicated_single_prompt():
     assert "outer areas may be cropped" in prompt
     assert "no calm, empty" in prompt
     assert "single_prompt values" in prompt
-    assert POSITIVE_SINGLE_SCENE in prompt
+    assert POSITIVE_SINGLE_SCENE_DESCRIPTION in prompt
     assert "no visible centre panel" not in prompt
 
 
@@ -935,6 +938,6 @@ def test_topic_visual_prompt_appends_validation_feedback():
     assert "2 artwork_prompts" in prompt
     assert prompt.index("Correction Note") < prompt.index("## Output format")
     correction = prompt.split("## Correction Note", 1)[1].split("## Task", 1)[0]
-    assert POSITIVE_SINGLE_SCENE in correction
+    assert POSITIVE_SINGLE_SCENE_DESCRIPTION in correction
     assert "must not mention seams" not in correction
     assert "diptychs, triptychs or left/right portions" not in correction

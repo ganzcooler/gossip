@@ -2,6 +2,7 @@
 
 import pytest
 
+from app.core.image_prompt_style import POSITIVE_SINGLE_SCENE_DESCRIPTION
 from app.core.post_models import (
     SummaryDraft,
     TopicDraft,
@@ -17,11 +18,6 @@ from app.services.visual_prompts import (
     write_topic_visual_prompts,
 )
 from tests.support.fake_llm import FakeLLMClient
-
-POSITIVE_SINGLE_SCENE = (
-    "One single, continuous scene that fills the entire frame edge to edge, "
-    "with natural detail continuing across the whole image."
-)
 
 PROTOCOL_TEXT = "TOP 5 Haushalt\nDer Rat beschließt den Haushalt einstimmig.\n"
 
@@ -64,7 +60,7 @@ async def test_visual_prompt_writer_gets_only_the_summary_draft():
     assert _draft().points[0].heading in call.prompt
     assert "Photorealistic editorial and reportage photography" in call.prompt
     assert "No frame" in call.prompt
-    assert POSITIVE_SINGLE_SCENE in call.prompt
+    assert POSITIVE_SINGLE_SCENE_DESCRIPTION in call.prompt
     assert "picture-in-picture" not in call.prompt
     assert "collage" not in call.prompt
     assert "split screen" not in call.prompt
@@ -139,7 +135,7 @@ async def test_topic_visual_prompt_writer_gets_only_its_draft_and_pair_count():
     assert "Return exactly 3 image prompts" in call.prompt
     assert "Photorealistic editorial and reportage photography" in call.prompt
     assert "No frame" in call.prompt
-    assert POSITIVE_SINGLE_SCENE in call.prompt
+    assert POSITIVE_SINGLE_SCENE_DESCRIPTION in call.prompt
     for forbidden in (
         "seams",
         "panels",
@@ -181,7 +177,7 @@ async def test_topic_visual_prompt_writer_requests_a_dedicated_single_prompt():
     assert "single_prompt" in fake.calls[0].prompt
     assert "middle third" in fake.calls[0].prompt
     assert "outer areas may be cropped" in fake.calls[0].prompt
-    assert POSITIVE_SINGLE_SCENE in fake.calls[0].prompt
+    assert POSITIVE_SINGLE_SCENE_DESCRIPTION in fake.calls[0].prompt
     assert "no visible centre panel" not in fake.calls[0].prompt
 
 
@@ -335,7 +331,7 @@ async def test_topic_visual_prompt_writer_retries_explicit_split_composition_lan
     correction = fake.calls[1].prompt
     assert "described more than one scene" in correction
     assert "Every prompt must describe one single continuous scene" in correction
-    assert POSITIVE_SINGLE_SCENE in correction
+    assert POSITIVE_SINGLE_SCENE_DESCRIPTION in correction
     assert "diptych/triptych" in correction
     assert "centre seam" in correction
     assert "without seams, panels, halves or left/right portions" not in correction
@@ -373,10 +369,17 @@ async def test_topic_visual_prompt_writer_rejects_split_language_after_retry():
         "The right portion shows the audience",
         "The left third shows the entrance",
         "A vertical divider runs through the scene",
+        "A vertical separator splits the frame",
+        "A panel layout across the spread",
+        "A panel split of the debate",
+        "The left/right half of the room",
         "A collage of council moments",
         "A picture-in-picture inset of the budget chart",
         "An image pair composition of the market square",
         "A centre seam divides the room",
+        "A center seam divides the room",
+        "Three panels of the council chamber",
+        "Multiple panels show the market",
     ],
 )
 async def test_topic_visual_prompt_writer_rejects_explicit_composition_terms(prompt):
