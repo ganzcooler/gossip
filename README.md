@@ -49,9 +49,10 @@ readable through the API.
    gently sarcastic, slightly exaggerated twist, while a fixed deterministic
    suffix is appended before every image-provider call. The shared guardrails
    allow fictional adults, scene text, numbers, signs, logos, coats of arms and
-   lettering, require continuous scene detail and forbid illustration, comic,
-   drawing, watercolour, 3D render, frames, borders, passepartouts, polaroid
-   edges, picture-in-picture, collages, split-screens and vignettes. Image
+   lettering, and ask for one single, continuous scene that fills the entire
+   frame edge to edge with natural detail across the whole image. They still
+   forbid illustration, comic, drawing, watercolour, 3D render, frames,
+   borders, passepartouts, polaroid edges and vignettes. Image
    generation requests a 9:16 image through the LLM port, center-fits it to
    exactly 1080×1920, and substitutes the deterministic blue brand fallback if
    the provider or payload fails. The final normalized cover is inspected by
@@ -99,10 +100,13 @@ readable through the API.
    `ceil(content_slides / 2)` artwork prompts from the Themenentwurf only. The
    topic-specific schema requires at least one artwork prompt, and the prompt
    states the exact number of image prompts the writer must return. Every
-   artwork prompt must describe one continuous photograph; the writer is
-   forbidden from using seam, panel, split, half, left/right portion, diptych or
-   triptych language, and a validator retries any response that does before
-   failing that Themenbeitrag at `visual_prompts`. These English prompts use the
+   artwork prompt must describe one continuous photograph, and the shared
+   wording asks for one single, continuous scene that fills the entire frame
+   edge to edge with natural detail across the whole image. A validator retries
+   responses that explicitly describe multi-scene compositions such as
+   diptychs, split screens, panels or collages; ordinary words such as "seam"
+   or "split" in natural scene detail are accepted. A second rejected response
+   fails that Themenbeitrag at `visual_prompts`. These English prompts use the
    same photorealistic editorial/reportage style,
    allow fictional adults and scene text, and add the deterministic no-frame
    suffix. The cover also receives the deterministic satire suffix.
