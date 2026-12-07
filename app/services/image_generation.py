@@ -22,8 +22,8 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageOps
 
 from app.core import config
+from app.core.image_prompt_style import POSITIVE_SINGLE_SCENE_DESCRIPTION
 from app.services.image_artifact_check import (
-    ArtifactFinding,
     ArtifactVerdict,
     check_image_artifacts,
 )
@@ -58,11 +58,11 @@ ASSET_STATUS_FALLBACK = "fallback"
 
 IMAGE_STYLE_SUFFIX = (
     "Photorealistic editorial reportage photography with natural light, real "
-    "materials and a believable scene. Continuous scene detail across the full "
-    "frame; no empty margins or flat blank areas. One single continuous "
-    "photograph; no illustration, cartoon, comic, drawing, watercolour or 3D "
-    "render. No frame, border, passepartout, polaroid edge, diptych, triptych, "
-    "multi-panel layout, picture-in-picture, collage, split screen or vignette."
+    "materials and a believable scene. "
+    f"{POSITIVE_SINGLE_SCENE_DESCRIPTION} "
+    "No empty margins or flat blank areas. No illustration, cartoon, comic, "
+    "drawing, watercolour or 3D render. No frame, border, passepartout, "
+    "polaroid edge or vignette."
 )
 
 COVER_SATIRE_SUFFIX = (
@@ -73,10 +73,9 @@ COVER_SATIRE_SUFFIX = (
 )
 
 ARTIFACT_RETRY_SUFFIX = (
-    "One single continuous full-bleed photograph that fills the entire frame "
-    "edge to edge, with real scene detail all the way into every corner. "
-    "Absolutely no white border, frame, blank band, white block, diptych, "
-    "triptych, multi-panel layout, split-screen seam or empty margin."
+    "A full-bleed photograph. "
+    f"{POSITIVE_SINGLE_SCENE_DESCRIPTION} "
+    "Absolutely no white border, frame, blank band, white block or empty margin."
 )
 MAX_IMAGE_ATTEMPTS = 2
 
@@ -141,15 +140,9 @@ def with_artifact_retry_suffix(prompt: str) -> str:
     return f"{prompt}\n\n{ARTIFACT_RETRY_SUFFIX}"
 
 
-def _retry_prompt(prompt: str, findings: tuple[ArtifactFinding, ...]) -> str:
-    attempt_prompt = with_artifact_retry_suffix(prompt)
-    if findings:
-        labels = ", ".join(finding.question for finding in findings)
-        attempt_prompt = (
-            f"{attempt_prompt}\n\nThe previous image failed the artifact check "
-            f"for: {labels}. Avoid those defects in the new image."
-        )
-    return attempt_prompt
+def _retry_prompt(prompt: str) -> str:
+    """Reinforce the desired single scene without naming rejected defect keys."""
+    return with_artifact_retry_suffix(prompt)
 
 
 def _save_rejected_attempt(
@@ -268,12 +261,11 @@ async def _generate_guarded_art(
 ) -> GeneratedImage:
     """Generate one final asset, retrying once when the decision model objects."""
     style_prompt = with_image_style_suffix(prompt)
-    findings: tuple[ArtifactFinding, ...] = ()
     rejections: list[str] = []
     verdict = None
 
     for attempt in range(1, MAX_IMAGE_ATTEMPTS + 1):
-        attempt_prompt = style_prompt if attempt == 1 else _retry_prompt(style_prompt, findings)
+        attempt_prompt = style_prompt if attempt == 1 else _retry_prompt(style_prompt)
         try:
             payload = await llm.generate_image(
                 role=role,
@@ -317,7 +309,6 @@ async def _generate_guarded_art(
                 size=size,
             )
 
-        findings = verdict.findings
         rejections.append(f"attempt {attempt}: {verdict.summary()}")
         logger.warning(
             "%s generation attempt %s/%s rejected by the %s artifact check: %s",

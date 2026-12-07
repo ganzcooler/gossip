@@ -3,10 +3,12 @@
 import base64
 import io
 import json
+import logging
 
 import pytest
 from PIL import Image, ImageDraw
 
+from app.core.image_prompt_style import POSITIVE_SINGLE_SCENE_DESCRIPTION
 from app.services.decision_models import ImagePart
 from app.services.image_generation import (
     ARTIFACT_RETRY_SUFFIX,
@@ -39,6 +41,20 @@ from app.services.llm_client import (
     LLMTransportError,
 )
 from tests.support.fake_llm import FakeLLMClient
+
+
+SPLIT_TERMS = (
+    "diptych",
+    "triptych",
+    "multi-panel",
+    "split",
+    "split screen",
+    "split-screen",
+    "collage",
+    "picture-in-picture",
+    "seam",
+    "panel",
+)
 
 
 def _png_bytes(size=(540, 960), color=(90, 140, 170)) -> bytes:
@@ -126,15 +142,16 @@ async def test_authentication_errors_propagate_immediately_without_fallback():
         await generate_summary_cover(fake, "Prompt")
 
 
-def test_image_style_suffix_forbids_illustration_and_frames():
+def test_image_style_suffix_describes_one_positive_scene_without_split_terms():
     assert IMAGE_STYLE_SUFFIX.startswith("Photorealistic editorial")
+    assert POSITIVE_SINGLE_SCENE_DESCRIPTION in IMAGE_STYLE_SUFFIX
     for required in (
         "natural light",
         "real materials",
-        "Continuous scene detail",
         "empty margins",
         "illustration",
         "cartoon",
+        "comic",
         "drawing",
         "watercolour",
         "3D render",
@@ -142,15 +159,11 @@ def test_image_style_suffix_forbids_illustration_and_frames():
         "border",
         "passepartout",
         "polaroid",
-        "picture-in-picture",
-        "diptych",
-        "triptych",
-        "multi-panel",
-        "collage",
-        "split screen",
         "vignette",
     ):
         assert required in IMAGE_STYLE_SUFFIX
+    for forbidden in SPLIT_TERMS:
+        assert forbidden not in IMAGE_STYLE_SUFFIX.lower()
 
 
 def test_image_style_suffix_is_deterministic_and_idempotent():
@@ -343,19 +356,21 @@ def test_artifact_retry_suffix_is_deterministic_and_idempotent():
 
     assert once == f"Prompt\n\n{ARTIFACT_RETRY_SUFFIX}"
     assert twice == once
+    assert POSITIVE_SINGLE_SCENE_DESCRIPTION in ARTIFACT_RETRY_SUFFIX
     for required in (
         "full-bleed",
-        "edge to edge",
-        "no white border",
-        "diptych",
-        "triptych",
-        "multi-panel",
-        "split-screen",
+        "white border",
+        "frame",
+        "blank band",
+        "white block",
+        "empty margin",
     ):
         assert required in ARTIFACT_RETRY_SUFFIX
+    for forbidden in SPLIT_TERMS:
+        assert forbidden not in ARTIFACT_RETRY_SUFFIX.lower()
 
 
-async def test_first_artifact_retries_once_with_the_full_bleed_suffix():
+async def test_first_artifact_retries_once_with_the_positive_retry_suffix():
     fake = FakeLLMClient(
         image_responses={"summary_cover": [_png_bytes(), _png_bytes()]},
         decision_responses={
@@ -379,10 +394,47 @@ async def test_first_artifact_retries_once_with_the_full_bleed_suffix():
         f"A wide calm civic scene\n\n{COVER_SATIRE_SUFFIX}\n\n"
         f"{IMAGE_STYLE_SUFFIX}\n\n{ARTIFACT_RETRY_SUFFIX}"
     )
-    assert "border_or_blank_area" in fake.image_calls[1].prompt
+    assert POSITIVE_SINGLE_SCENE_DESCRIPTION in fake.image_calls[1].prompt
+    assert "border_or_blank_area" not in fake.image_calls[1].prompt
     assert fake.image_calls[0].role == fake.image_calls[1].role == "summary_cover"
     assert fake.image_calls[0].aspect_ratio == fake.image_calls[1].aspect_ratio == "9:16"
     assert len(fake.decision_calls) == 2
+
+
+async def test_panel_finding_stays_out_of_the_retry_prompt_but_in_logs_and_metadata(
+    tmp_path, caplog
+):
+    fake = FakeLLMClient(
+        image_responses={"summary_cover": [_png_bytes(), _png_bytes()]},
+        decision_responses={
+            "summary_cover_artifact_check": [
+                {"panel_or_seam": 0.9},
+                {},
+            ]
+        },
+    )
+
+    with caplog.at_level(logging.WARNING):
+        result = await generate_summary_cover(
+            fake,
+            "A wide calm civic scene",
+            rejected_dir=tmp_path,
+            rejected_name="cover",
+        )
+
+    assert result.status == "ready"
+    assert len(fake.image_calls) == MAX_IMAGE_ATTEMPTS == 2
+    retry_prompt = fake.image_calls[1].prompt
+    assert POSITIVE_SINGLE_SCENE_DESCRIPTION in retry_prompt
+    assert ARTIFACT_RETRY_SUFFIX in retry_prompt
+    assert "panel_or_seam" not in retry_prompt
+
+    metadata = json.loads(
+        (tmp_path / "cover-attempt-1-rejected.json").read_text(encoding="utf-8")
+    )
+    assert metadata["findings"][0]["question"] == "panel_or_seam"
+    assert metadata["findings"][0]["probability"] == 0.9
+    assert "panel_or_seam" in caplog.text
 
 
 async def test_persistent_artifact_falls_back_with_an_explanatory_error():
@@ -405,6 +457,8 @@ async def test_persistent_artifact_falls_back_with_an_explanatory_error():
     assert "typesafe/jev-1.14" in result.error
     assert len(fake.image_calls) == MAX_IMAGE_ATTEMPTS
     assert len(fake.decision_calls) == MAX_IMAGE_ATTEMPTS
+    assert "border_or_blank_area" not in fake.image_calls[1].prompt
+    assert "panel_or_seam" not in fake.image_calls[1].prompt
     assert result.image.tobytes() == topic_cover_fallback_art().tobytes()
 
 
