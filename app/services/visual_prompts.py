@@ -12,6 +12,7 @@ import re
 
 from pydantic import ValidationError
 
+from app.core.image_prompt_style import POSITIVE_SINGLE_SCENE_DESCRIPTION
 from app.core.post_models import (
     SummaryDraft,
     TopicDraft,
@@ -29,50 +30,68 @@ TOPIC_VISUAL_PROMPTS_ROLE = "topic_visual_prompts"
 
 logger = logging.getLogger(__name__)
 
-# Positive split language in a generated image prompt makes the provider draw a
-# diptych with a visible centre seam. The writer is told not to use these terms
-# at all; this validator enforces it at the step boundary.
+# Explicit split-composition language makes the provider draw more than one
+# scene. Ordinary words such as "seam" or "split" are allowed when they describe
+# natural scene detail; only explicit composition terms are rejected here.
 _SPLIT_COMPOSITION_PATTERNS = (
-    ("seam", re.compile(r"\bseams?\b", re.IGNORECASE)),
+    (
+        "diptych/triptych",
+        re.compile(r"\b(?:diptych|triptych)s?\b", re.IGNORECASE),
+    ),
+    (
+        "split screen",
+        re.compile(r"\bsplit[\s-]+screens?\b", re.IGNORECASE),
+    ),
     (
         "panel",
         re.compile(
-            r"\b(?:two|three|multiple|centre|center|central|vertical)\s+panels?\b"
-            r"|\bmulti-panel\b|\bpanel\s+(?:composition|layout|split)\b",
+            r"\bmulti[\s-]+panels?\b"
+            r"|\b(?:two|three|multiple|centre|center|central|vertical)"
+            r"[\s-]+panels?\b"
+            r"|\bpanels?\s+(?:composition|layout|split)\b",
             re.IGNORECASE,
         ),
     ),
-    ("split", re.compile(r"\bsplits?\b|\bsplit-screen\b", re.IGNORECASE)),
     (
-        "halves",
+        "left/right half",
         re.compile(
-            r"\bhalves\b|\b(?:left|right)\s+half\b|\btwo\s+halves\b",
+            r"\b(?:left|right)[\s-]+hal(?:f|ves)\b"
+            r"|\bleft/right\s+hal(?:f|ves)\b",
             re.IGNORECASE,
         ),
     ),
     (
         "left/right portion",
         re.compile(
-            r"\b(?:left|right)\s+(?:portion|third)\b|\bleft/right\b",
+            r"\b(?:left|right)[\s-]+(?:portion|third)s?\b"
+            r"|\bleft/right\s+(?:portion|third)s?\b",
             re.IGNORECASE,
         ),
     ),
     (
-        "diptych/triptych",
-        re.compile(r"\b(?:diptych|triptych)\b", re.IGNORECASE),
+        "vertical divider",
+        re.compile(
+            r"\bvertical[\s-]+(?:divider|separator)s?\b",
+            re.IGNORECASE,
+        ),
     ),
     ("collage", re.compile(r"\bcollages?\b", re.IGNORECASE)),
     (
-        "vertical divider",
-        re.compile(r"\bvertical\s+(?:divider|separator)\b", re.IGNORECASE),
+        "picture-in-picture",
+        re.compile(r"\bpicture[\s-]+in[\s-]+picture\b", re.IGNORECASE),
     ),
     (
         "pair composition",
         re.compile(
-            r"\b(?:image|artwork|photo|photograph)\s+pair\b"
+            r"\b(?:image|artwork|photo|photograph)\s+pair\s+"
+            r"(?:composition|layout|format)\b"
             r"|\bpair\s+(?:composition|layout|format)\b",
             re.IGNORECASE,
         ),
+    ),
+    (
+        "centre seam",
+        re.compile(r"\b(?:centre|center)[\s-]+seams?\b", re.IGNORECASE),
     ),
 )
 
@@ -192,13 +211,14 @@ async def write_topic_visual_prompts(
                 )
             elif findings := _split_findings(result):
                 error = VisualPromptError(
-                    "Visual prompt writer described a split composition ("
+                    "The previous attempt described more than one scene ("
                     + "; ".join(
                         f"{label}: {', '.join(hits)}"
                         for label, hits in findings.items()
                     )
-                    + "). Describe one continuous photograph without seams, "
-                    "panels, halves or left/right portions."
+                    + "). Every prompt must describe one single continuous "
+                    "scene. "
+                    + POSITIVE_SINGLE_SCENE_DESCRIPTION
                 )
             else:
                 return result
